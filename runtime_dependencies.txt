@@ -95,7 +95,7 @@ tools/nl2_sync/validation.py|analyzer|239
 tools/nl2_sync_benchmark/__init__.py|analyzer|239
 tools/nl2_sync_benchmark/__main__.py|analyzer|239
 tools/nl2_sync_benchmark/pipeline.py|analyzer|254
-tools/nl2_sync_benchmark/runner.py|analyzer|239
+tools/nl2_sync_benchmark/runner.py|analyzer|254
 tools/nl2_timing_study/__init__.py|analyzer|239
 tools/nl2_timing_study/__main__.py|analyzer|239
 tools/nl2_timing_study/analysis.py|analyzer|239

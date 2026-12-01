@@ -12,14 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_user_to_internal_preserves_all_canonical_dofs():
     values = (0.25, -0.50, 0.75, -0.10, 0.20, -0.30)
-    pose = PoseMotion("chair_v3", ROOT, "left")
+    pose = PoseMotion("chair_v3", ROOT, "right")
     pose.set_normalized(values)
     assert pose.normalized == values
 
 
 def test_real_preview_preserves_all_canonical_dofs():
     values = (10.0, -20.0, 30.0, 0.1, -0.1, 0.12)
-    pose = PoseMotion("chair_v3", ROOT, "left")
+    pose = PoseMotion("chair_v3", ROOT, "right")
     pose.set_normalized(value / limit for value, limit in zip(values, pose.backend.k.limits_1dof))
     requested, applied = pose.preview()
     assert requested == pytest.approx(values)

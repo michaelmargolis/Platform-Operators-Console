@@ -1,4 +1,4 @@
-<!-- ARCHITECTURE.md ver 8 -->
+<!-- ARCHITECTURE.md ver 9 -->
 # Platform Operators Console — Architecture and Hardware Guide
 
 **Audience:**  maintainers, Engineering students and researchers extending the motion-platform system  
@@ -112,7 +112,7 @@ POC should remain usable with test adapters and a receiver emulator even when th
 
 The rider frame is right-handed with X forward, Y left and Z up. Positive roll raises the left side, positive pitch lowers the nose and positive yaw turns left. Real poses use mm and radians. IK applies translation and the rotation `Rz(yaw) Ry(pitch) Rx(roll)` directly to the neutral-height geometry. A positive ride-neutral Z offset raises the platform. The Ground-Loading hull uses the same rotation centre as IK.
 
-The current Festo order on both supported platforms is the paired order of their configuration arrays. `festo_valve0_side` in the machine-local configuration must be rider-right on Ground-Loading and rider-left on Chair V3. Mismatched wiring settings fail before output initialization. A future Chair right-side wiring release needs its own approved channel map. The live controller, Pose Sender and Analyzer use the shared geometry initialization.
+Both supported platforms require rider-right `festo_valve0_side` in the machine-local configuration. Mismatched wiring settings fail before output initialization. The live backend maps channel 0 through 5 to cfg pairs `[0, 1, 2, 3, 4, 5]` for Ground-Loading and `[5, 4, 3, 2, 1, 0]` for Chair V3 before pressure conversion. A different plumbing arrangement needs its own verified map. POC and Pose Sender share this backend. Analyzer uses the same geometry in cfg-pair order.
 
 New normalized capture fields carry `rider_xyz_rpy_v1`. Known historical NL2 capture columns have their derived Z converted once at the reader. Native telemetry and original files retain their recorded values. Existing dynamic studies require requalification against the canonical convention and reference geometry before export as a new package or use by POC. The original diagnostics can be replayed in their historical checkout.
 

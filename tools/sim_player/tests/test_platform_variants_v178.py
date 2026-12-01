@@ -1,4 +1,4 @@
-# test_platform_variants_v178.py ver 7
+# test_platform_variants_v178.py ver 8
 """Platform propagation and JSON candidate saving without Qt or physical I/O."""
 from dataclasses import replace
 from types import SimpleNamespace
@@ -42,7 +42,7 @@ def test_default_platform_uses_complete_local_config_without_modifying_canonical
         '"sim_host_service":{"enabled":true,"address":"192.168.0.4","port":10040,'
         '"heartbeat_interval_s":1.0,"heartbeat_timeout_s":3.0},'
         '"digital_twin":{"address":"-","port":10020},'
-        '"festo_valve0_side":{"platform_v2":"right","chair_v3":"left",'
+        '"festo_valve0_side":{"platform_v2":"right","chair_v3":"right",'
         '"chair_v2":"left","Falcon":"right"}}'
     )
     local = tmp_path / 'poc_config_local.json'
@@ -64,6 +64,7 @@ def test_recording_uses_selected_geometry_limits_floor_and_snapshot(tmp_path):
     chair=load_recording(path,platform='chair_v3',default_standard_variant=True)
     assert mdx.platform_key=='platform_v2' and chair.platform_key=='chair_v3'
     assert mdx.max_length_mm==1000 and chair.max_length_mm==800
+    assert chair.channel_to_pair == tuple(range(6))
     assert mdx.min_length_mm==750 and chair.min_length_mm==600
     assert mdx.frames[0].muscle_lengths_mm!=chair.frames[0].muscle_lengths_mm
     assert mdx.frames[0].modeled_clearance_mm is not None

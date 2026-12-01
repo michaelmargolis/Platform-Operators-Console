@@ -1,4 +1,4 @@
-#config_store.py  ver 13
+#config_store.py  ver 14
 from __future__ import annotations
 
 import ipaddress
@@ -136,8 +136,8 @@ class ConfigStore:
         local = self._read_json(self.local_path, "local POC configuration")
 
         # v250 adds one machine-local physical wiring field. Older v249 local
-        # files did not contain it. Add only this field, using canonical values
-        # chosen to reproduce each platform's pre-v250 geometry/channel order.
+        # files did not contain it. Add only this field, using the canonical
+        # values for the approved plumbing in this release.
         # This is a one-time schema migration, not runtime value merging.
         migrated = []
         if "festo_valve0_side" in canonical and "festo_valve0_side" not in local:

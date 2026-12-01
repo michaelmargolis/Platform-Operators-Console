@@ -1,4 +1,4 @@
-#poc_core.py ver 65
+#poc_core.py ver 66
 from __future__ import annotations
 
 import configparser
@@ -894,7 +894,10 @@ class PocCore(QtCore.QObject):
     def get_output_snapshot(self) -> dict:
         backend = getattr(self.platform, "backend", None)
         cfg = getattr(backend, "cfg", None)
-        lengths = tuple(float(v) for v in getattr(backend, "muscle_lengths", (0.0,) * 6))
+        lengths = getattr(
+            backend, "channel_muscle_lengths", getattr(backend, "muscle_lengths", (0.0,) * 6)
+        )
+        lengths = tuple(float(v) for v in lengths)
         pressures = tuple(float(v) for v in getattr(backend, "sent_pressures", (0.0,) * 6))
         max_length = float(getattr(cfg, "MUSCLE_MAX_LENGTH", 1000.0)) if cfg is not None else 1000.0
         range_length = float(getattr(cfg, "MUSCLE_LENGTH_RANGE", 250.0)) if cfg is not None else 250.0

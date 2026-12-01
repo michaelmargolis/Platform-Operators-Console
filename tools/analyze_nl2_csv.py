@@ -1,4 +1,4 @@
-# analyze_nl2_csv.py ver 18
+# analyze_nl2_csv.py ver 19
 """Standalone NL2 CSV playback / muscle-length study; no POC outputs are created.
 
 Place in POC/tools; run: python tools/analyze_nl2_csv.py PATH_TO_CAPTURE.csv
@@ -81,6 +81,8 @@ def make_backend(platform_key):
     """Use POC workspace implementation, without constructing MuscleOutput/Festo."""
     backend = SopPlatformBackend.__new__(SopPlatformBackend)
     configure_platform_geometry(backend, PLATFORMS[platform_key]["sop_config_module"])
+    # Offline recordings and research diagnostics use cfg-pair order.
+    backend.channel_to_pair = tuple(range(6))
     return backend
 
 

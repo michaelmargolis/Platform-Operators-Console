@@ -1,4 +1,4 @@
-# replay.py ver 2
+# replay.py ver 3
 """Replay real production code at 20Hz with the benchmark's null interfaces.
 
 Search arrays are measured at the actual post-washout boundary. Final verification
@@ -155,6 +155,7 @@ def verify_production(root, series, reference, platform, profile):
         return value
     pipe.telem.process=process
     out=[];raw=[];floors=[];norms=[];applied_real=[];limited=[];clipped=[];pressures=[];valid=[];ph=[];st=[]
+    pair_to_channel = np.argsort(pipe.backend.channel_to_pair)
     try:
         for t in ticks:
             old=cursor
@@ -171,7 +172,9 @@ def verify_production(root, series, reference, platform, profile):
             out.append(list(pipe.backend.muscle_lengths));norms.append(req)
             applied_real.append(list(pipe.backend.last_applied_real_transform))
             limited.append(row['workspace_limited']);clipped.append(row['final_length_clip'])
-            pressures.append(list(pipe.backend.sent_pressures));ph.append(row['profile_phase_s']);st.append(row['match_status'])
+            # Keep replay pressures aligned with the cfg-pair lengths above.
+            pressures.append(np.asarray(pipe.backend.sent_pressures)[pair_to_channel])
+            ph.append(row['profile_phase_s']);st.append(row['match_status'])
         return {'time':ticks,'valid':np.array(valid),'norm':np.array(norms),'requested':np.array(raw),
                 'output':np.array(out),'floor':np.array([np.nan if x is None else x for x in floors]),
                 'limited':np.array(limited),'clipped':np.array(clipped),'applied_real':np.array(applied_real),

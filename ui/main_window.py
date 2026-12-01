@@ -1872,7 +1872,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._draw_sim_view(
             self.lbl_top_view, self._sim_view_pixmaps.get("top"),
-            int(sway * XLATE_SCALE), int(surge * XLATE_SCALE), yaw * ROTATE_SCALE,
+            int(sway * XLATE_SCALE), int(surge * XLATE_SCALE), -yaw * ROTATE_SCALE,
         )
 
     @staticmethod

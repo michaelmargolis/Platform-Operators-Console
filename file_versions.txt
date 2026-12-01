@@ -3,20 +3,20 @@
 # Runtime versions are derived from runtime_dependencies.txt (POC v254; Analyzer v254)
 # Relative path | expected version
 .gitattributes|1
-config/platforms.py|8
+config/platforms.py|9
 controls/__init__.py|1
 controls/serial_remote.py|1
 controls/buttons.py|1
 controls/rotary_encoder.py|1
 controls/physical_controls.py|8
-core/config_store.py|13
+core/config_store.py|14
 core/digital_twin.py|3
-core/poc_core.py|65
-core/platform_controller.py|22
+core/poc_core.py|66
+core/platform_controller.py|23
 kinematics/cfg_SuspendedPlatformMdx.py|6
 kinematics/cfg_SuspendedChairFalcon.py|1
 kinematics/cfg_SuspendedChair.py|6
-kinematics/README.md|10
+kinematics/README.md|11
 output/__init__.py|1
 output/d_to_p.py|2
 output/chair_DtoP_synthesized.csv|1
@@ -56,7 +56,7 @@ sims/xplane/transport.py|1
 sims/xplane/plugin/PI_Mdx_telemetry_ui.py|2
 sims/xplane/plugin/PI_Mdx_telemetry.py|3
 tests/__init__.py|1
-tests/test_config_store.py|11
+tests/test_config_store.py|12
 tests/test_digital_twin.py|5
 tests/test_serial_remote.py|1
 tests/test_physical_controls.py|7
@@ -88,7 +88,7 @@ ui/transform_viewer.py|1
 ui/sim_tabs.py|2
 requirements.txt|3
 poc.py|6
-poc_config.json|9
+poc_config.json|10
 app_versions.py|1
 runtime_dependencies.txt|12
 version_check.py|7
@@ -105,7 +105,7 @@ raspi/install-test-poc-launcher.sh|4
 raspi/test-poc-network-helper.sh|1
 raspi/README.md|18
 raspi/assets/README.md|3
-docs/ARCHITECTURE.md|8
+docs/ARCHITECTURE.md|9
 docs/CANONICAL_RIDE_CAPTURE_V230.md|2
 docs/digital_twin/POC_DIGITAL_TWIN_UDP_HANDOVER_v1.md|4
 docs/digital_twin/UNITY_DIGITAL_TWIN_DEVELOPMENT_HANDOFF.md|8
@@ -125,7 +125,7 @@ changelog.txt|96
 README.md|26
 file_versions.txt|253
 tests/test_parking_workflow.py|1
-tests/test_parking_poc.py|3
+tests/test_parking_poc.py|4
 tests/test_twin_extension_v150.py|2
 docs/PARKING_OPERATION_V149.md|1
 docs/Project Ideas.md|3
@@ -145,12 +145,12 @@ tests/test_nl2_shs_gate_v161.py|1
 output/fstlib/pose_sender.py|6
 output/fstlib/pose_sender_logic.py|4
 output/fstlib/POSE_SENDER_README.md|5
-tests/test_pose_sender_v163.py|4
+tests/test_pose_sender_v163.py|5
 tests/test_pose_sender_v164.py|1
 tests/test_pose_sender_v165.py|2
-tools/analyze_nl2_csv.py|18
+tools/analyze_nl2_csv.py|19
 tests/test_mdx_roll_channels_v166.py|3
-tests/test_festo_valve0_side_v250.py|2
+tests/test_festo_valve0_side_v250.py|3
 tests/test_nl2_angular_scaling_v167.py|1
 tests/test_nl2_park_selection_v168.py|1
 tests/test_nl2_ride_completion_v169.py|2
@@ -161,7 +161,7 @@ sims/nolimits2/ride_config.py|8
 sims/nolimits2/angular_cues.py|1
 tests/test_ride_variants_v176.py|4
 tests/test_ride_labels_v177.py|1
-core/platform_geometry.py|4
+core/platform_geometry.py|5
 sims/nolimits2/ride_variants/.gitignore|1
 sims/nolimits2/variant_store.py|5
 tests/conftest.py|2
@@ -201,7 +201,7 @@ tools/sim_player/tests/test_anomaly_detection_v10.py|1
 tools/sim_player/tests/test_loop_range_v8.py|1
 tools/sim_player/tests/test_muscle_extrema_v12.py|1
 tools/sim_player/tests/test_paused_video_preview.py|1
-tools/sim_player/tests/test_platform_variants_v178.py|7
+tools/sim_player/tests/test_platform_variants_v178.py|8
 tools/sim_player/tests/test_qt6_api_migration_v5.py|2
 tools/sim_player/tests/test_qt6_backend_contract.py|1
 tools/sim_player/tests/test_qt6_gui_smoke.py|1
@@ -296,7 +296,7 @@ tools/sim_player/workspace_help_content.py|13
 core/dynamic_profiles.py|3
 tools/nl2_dynamic_profiles/__init__.py|1
 tools/nl2_dynamic_profiles/__main__.py|2
-tools/nl2_dynamic_profiles/replay.py|2
+tools/nl2_dynamic_profiles/replay.py|3
 tools/nl2_dynamic_profiles/evaluate.py|1
 tools/nl2_dynamic_profiles/output.py|1
 tools/nl2_dynamic_profiles/promote.py|2
@@ -319,7 +319,7 @@ tests/test_poc_ride_selector_v237.py|3
 tests/test_app_versions_v239.py|14
 tests/test_shs_local_sim_cycle_v241.py|3
 tests/test_poc_sim_swap_test_v243.py|1
-tests/test_dynamic_clearance_v202.py|2
+tests/test_dynamic_clearance_v202.py|3
 tools/sim_player/tests/test_dynamic_study_workspace_v202.py|1
 tools/sim_player/tests/test_dynamic_session_rides_v211.py|3
 tools/sim_player/tests/test_dynamic_session_selector_v212.py|5
@@ -331,8 +331,8 @@ docs/POC_V215_DYNAMIC_WIZARD_IMPORT_VERIFICATION.txt|1
 tools/sim_player/tests/test_plot_compatibility_v203.py|1
 tools/sim_player/task_workspace_models.py|1
 tools/nl2_sync_benchmark/__init__.py|1
-tools/nl2_sync_benchmark/pipeline.py|2
-tools/nl2_sync_benchmark/runner.py|1
+tools/nl2_sync_benchmark/pipeline.py|3
+tools/nl2_sync_benchmark/runner.py|2
 tools/nl2_sync/host.py|1
 tools/sim_player/tests/test_dynamic_optimizer_dependencies_v205.py|1
 
@@ -367,5 +367,5 @@ tools/sim_player/tests/test_dynamic_profile_review.py|1
 tools/sim_player/tests/test_panel_parity_v023.py|1
 tools/sim_player/tests/test_workspace_panels_qt_v023.py|1
 core/motion_convention.py|1
-docs/digital_twin/POC_DIGITAL_TWIN_UDP_HANDOVER_v2.md|1
-tests/test_canonical_motion.py|1
+docs/digital_twin/POC_DIGITAL_TWIN_UDP_HANDOVER_v2.md|2
+tests/test_canonical_motion.py|2

@@ -1,4 +1,4 @@
-<!-- README.md ver 10 -->
+<!-- README.md ver 11 -->
 # Kinematics
 
 `kinematics_V3.py` implements the suspended-platform geometry used by the POC
@@ -22,10 +22,10 @@ The intended configuration modules are:
   chair_v2 or any 1000 mm platform.
 
 POC selects Ground-Loading and Chair V3. Chair V2 and Falcon definitions
-are historical geometry for this release. The active configuration arrays
-preserve the existing Festo channel order, with right-side valve 0 on
-Ground-Loading and left-side valve 0 on Chair V3. The drawing labels show
-placement, while the cfg files supply the exact paired attachment coordinates.
+are historical geometry for this release. The cfg files supply the exact
+paired attachment coordinates in the rider frame. Valve 0 is on the rider's
+right on both active platforms. Ground-Loading uses cfg pairs 0 through 5
+in order. Chair V3 uses pairs 5 through 0 in order.
 
 All applied poses use the rider frame with X forward, Y left and Z up.
 Rotations use `Rz(yaw) Ry(pitch) Rx(roll)` with angles in radians. The

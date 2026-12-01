@@ -1,6 +1,7 @@
-# test_canonical_motion.py ver 1
+# test_canonical_motion.py ver 2
 """Independent rider-frame and release wiring checks with no network output."""
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,27 +12,75 @@ from output.fstlib.pose_sender_logic import MemoryFesto, PoseMotion
 from tools.analyze_nl2_csv import make_backend
 
 
-@pytest.mark.parametrize("platform,side", [("platform_v2", "right"), ("chair_v3", "left")])
-def test_reference_geometry_matches_approved_valve_order(platform, side):
+@pytest.mark.parametrize("platform, channel_to_pair", [
+    ("platform_v2", (0, 1, 2, 3, 4, 5)),
+    ("chair_v3", (5, 4, 3, 2, 1, 0)),
+])
+def test_reference_geometry_matches_approved_valve_order(platform, channel_to_pair):
     cfg_module = PLATFORMS[platform]["sop_config_module"]
     backend = SopPlatformBackend(cfg_module, festo_interface=MemoryFesto(),
-                                 festo_valve0_side=side)
+                                 festo_valve0_side="right")
     offline = make_backend(platform)
-    assert backend.festo_valve0_side == side
+    assert backend.festo_valve0_side == "right"
     assert backend.geometry_id == offline.geometry_id
-    assert backend.channel_to_pair == offline.channel_to_pair == tuple(range(6))
-    assert (backend.k.base_coords[0, 1] > 0) == (side == "left")
+    assert backend.channel_to_pair == channel_to_pair
+    assert offline.channel_to_pair == tuple(range(6))
+    assert backend.k.base_coords[channel_to_pair[0], 1] < 0
     np.testing.assert_array_equal(backend.k.base_coords, backend.cfg.base_coords)
     np.testing.assert_array_equal(backend.k.platform_local_coords, backend.cfg.platform_coords)
 
 
-@pytest.mark.parametrize("platform,side", [("platform_v2", "left"), ("chair_v3", "right")])
+def test_chair_output_and_snapshot_use_confirmed_channel_order(monkeypatch):
+    from core.poc_core import PocCore
+
+    sink = MemoryFesto()
+    backend = SopPlatformBackend(PLATFORMS["chair_v3"]["sop_config_module"],
+                                 festo_interface=sink, festo_valve0_side="right")
+    request = (0.11, 0.22, 0.08, 0.3, -0.25, 0.33)
+    rider_pose = tuple(axis * limit for axis, limit in zip(request, backend.cfg.LIMITS_1DOF_TRANFORM))
+    reference = make_backend("chair_v3")
+    _, actuator_lengths = reference.k.inverse_kinematics(rider_pose, return_lengths=True)
+    pair_lengths = list(reference.k.muscle_lengths_from_lengths(actuator_lengths))
+    assert pair_lengths != pair_lengths[::-1]
+    observed = []
+    convert_pressures = backend.muscle_output.muscle_length_to_pressure
+
+    def record_conversion(channel_lengths):
+        observed.append(list(channel_lengths))
+        return convert_pressures(channel_lengths)
+
+    monkeypatch.setattr(backend.muscle_output, "muscle_length_to_pressure", record_conversion)
+    backend.move(request)
+    backend.set_payload_level(2)
+    core = SimpleNamespace(platform=SimpleNamespace(backend=backend), payload_level=backend.payload_level)
+    snapshot = PocCore.get_output_snapshot(core)
+    assert tuple(backend.last_applied_real_transform) == pytest.approx(rider_pose)
+    assert backend.muscle_lengths == pair_lengths
+    assert observed == [pair_lengths[::-1], pair_lengths[::-1]]
+    assert snapshot["channel_to_pair"] == (5, 4, 3, 2, 1, 0)
+    assert snapshot["muscle_lengths"] == tuple(pair_lengths[::-1])
+    assert snapshot["pressures"] == sink.last_words[:6]
+    assert len(sink.last_words) == 7
+
+
+@pytest.mark.parametrize("platform,side", [("platform_v2", "left"), ("chair_v3", "left")])
 def test_future_wiring_is_rejected_before_pressures_are_calculated(platform, side):
     sink = MemoryFesto()
     with pytest.raises(ValueError, match="valve 0"):
         SopPlatformBackend(PLATFORMS[platform]["sop_config_module"],
                            festo_interface=sink, festo_valve0_side=side)
     assert sink.generation == 0
+
+
+def test_duplicate_attachment_pair_is_rejected_before_festo_initialization(monkeypatch):
+    from unittest.mock import patch
+
+    chair = PLATFORMS["chair_v3"]
+    monkeypatch.setitem(chair, "channel_to_pair", (5, 4, 3, 2, 1, 1))
+    with patch("output.muscle_output.MuscleOutput") as output:
+        with pytest.raises(ValueError, match="Invalid valve-to-pair map"):
+            SopPlatformBackend(chair["sop_config_module"], festo_valve0_side="right")
+    output.assert_not_called()
 
 
 @pytest.mark.parametrize("platform", ["platform_v2", "chair_v3"])
@@ -61,7 +110,7 @@ def test_pose_sender_positive_heave_uses_canonical_real_z():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
-    pose = PoseMotion("chair_v3", root, "left")
+    pose = PoseMotion("chair_v3", root, "right")
     pose.set_normalized((0, 0, 0.2, 0, 0, 0))
     requested, limited = pose.preview()
     assert requested[2] == limited[2] == pytest.approx(20.0)

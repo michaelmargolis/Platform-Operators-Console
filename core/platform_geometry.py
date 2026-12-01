@@ -1,4 +1,4 @@
-# platform_geometry.py ver 4
+# platform_geometry.py ver 5
 """Shared floor applicability/geometry setup for live and offline backends."""
 from functools import lru_cache
 import hashlib
@@ -70,7 +70,7 @@ def geometry_id_for_platform(platform_key):
 
 
 def configure_platform_geometry(backend, config_module, *, festo_valve0_side=None):
-    """Load the verified rider-frame geometry in this release's Festo order."""
+    """Load the rider-frame geometry and the verified map from valves to cfg pairs."""
     definition = next((item for item in PLATFORMS.values()
                        if item["sop_config_module"] == config_module), None)
     if definition is None:
@@ -79,21 +79,28 @@ def configure_platform_geometry(backend, config_module, *, festo_valve0_side=Non
     if festo_valve0_side is not None and festo_valve0_side != approved_side:
         raise ValueError(f"{definition['name']} requires rider-{approved_side} Festo valve 0 in this release")
 
+    channel_to_pair = definition["channel_to_pair"]
+    if sorted(channel_to_pair) != list(range(6)):
+        raise ValueError(
+            f"Invalid valve-to-pair map for {definition['name']}; expected a permutation of 0 through 5"
+        )
+
     cfg = import_module(config_module).PlatformConfig()
     sign = 1 if approved_side == "left" else -1
     for name, points in (("upper", cfg.base_coords), ("lower", cfg.platform_coords)):
         if len(points) != 6:
             raise ValueError(f"Expected six {name} attachment points for {definition['name']}")
-        for index, point in enumerate(points):
+        for channel, pair in enumerate(channel_to_pair):
+            point = points[pair]
             if len(point) != 3 or not all(math.isfinite(value) for value in point):
-                raise ValueError(f"Invalid {name} attachment point {index}")
-            expected_sign = sign if index < 3 else -sign
+                raise ValueError(f"Invalid {name} attachment point {pair}")
+            expected_sign = sign if channel < 3 else -sign
             if point[1] * expected_sign <= 0:
-                raise ValueError(f"{name} attachment point {index} disagrees with the approved valve order")
+                raise ValueError(f"{name} attachment point {pair} disagrees with the approved valve order")
 
     backend.cfg = cfg
     backend.festo_valve0_side = approved_side
-    backend.channel_to_pair = tuple(range(6))
+    backend.channel_to_pair = channel_to_pair
     backend.geometry_id = _geometry_id(cfg)
     backend.k = Kinematics()
     params = PlatformParams(cfg.MUSCLE_MIN_LENGTH, cfg.MUSCLE_MAX_LENGTH,

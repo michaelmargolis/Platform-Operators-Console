@@ -1,4 +1,4 @@
-# test_pose_sender_v163.py ver 4
+# test_pose_sender_v163.py ver 5
 """Pure tests for Pose Sender, without Qt, sockets or actual actuator output."""
 from pathlib import Path
 
@@ -86,10 +86,11 @@ def test_pose_sender_can_apply_machine_local_valve0_side():
     assert tuple(right.backend.k.base_coords[0]) == (413, -566, 1083)
     with pytest.raises(ValueError, match="valve 0"):
         PoseMotion("platform_v2", ROOT, festo_valve0_side="left")
-    chair = PoseMotion("chair_v3", ROOT, festo_valve0_side="left")
+    chair = PoseMotion("chair_v3", ROOT, festo_valve0_side="right")
+    assert chair.backend.channel_to_pair == (5, 4, 3, 2, 1, 0)
     assert tuple(chair.backend.k.base_coords[0]) == (380, 518, 1048)
     with pytest.raises(ValueError, match="valve 0"):
-        PoseMotion("chair_v3", ROOT, festo_valve0_side="right")
+        PoseMotion("chair_v3", ROOT, festo_valve0_side="left")
 
 
 def test_mdx_unpark_move_park_reuses_backend_and_floor_limiter():

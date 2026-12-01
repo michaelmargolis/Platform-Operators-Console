@@ -1,4 +1,4 @@
-# runner.py ver 1
+# runner.py ver 2
 """Two replay modes: deterministic throughput and actual 20Hz scheduling.
 
 The same prerecorded packet arrivals feed both baseline and B+C runs. Rows are
@@ -117,7 +117,7 @@ def replay(root,trace,reference,platform,args,sync,encoded):
                        input_age_ms=1000*(live-encoded[cursor-1][0]) if cursor else None,
                        over_50ms=row['total_ms']>50,skipped_deadlines=0)
             # Output equivalence is checked outside the timing envelope.
-            values=[float(v) for v in pipe.backend.muscle_lengths]+[float(v) for v in pipe.backend.sent_pressures]
+            values=[float(v) for v in pipe.backend.channel_muscle_lengths]+[float(v) for v in pipe.backend.sent_pressures]
             if not all(math.isfinite(v) for v in values):raise ValueError('Nonfinite output calculation')
             digest.update(struct.pack('>12d',*values))
             if args.mode=='realtime':

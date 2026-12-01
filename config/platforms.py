@@ -1,4 +1,4 @@
-# platforms.py ver 8
+# platforms.py ver 9
 """Physical-platform metadata used by the prototype selector.
 
 The module paths match the current POC kinematics configuration. The canonical
@@ -14,11 +14,13 @@ PLATFORMS = {
         "platform_name": "wheelchair_platform",
         "sop_config_module": "kinematics.cfg_SuspendedPlatformMdx",
         "festo_valve0_side": "right",
+        "channel_to_pair": (0, 1, 2, 3, 4, 5),
     },
     "chair_v3": {
         "name": "V3 Chair",
         "sop_config_module": "kinematics.cfg_SuspendedChairV3",
-        "festo_valve0_side": "left",
+        "festo_valve0_side": "right",
+        "channel_to_pair": (5, 4, 3, 2, 1, 0),
     },
 }
 

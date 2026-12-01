@@ -1,4 +1,4 @@
-#test_dynamic_clearance_v202.py ver 2
+#test_dynamic_clearance_v202.py ver 3
 """Commissioning floor-clearance setting, independent of hardware and live Qt."""
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,7 +49,7 @@ def test_config_store_persists_adjustment_only_to_local_file(tmp_path):
         '"sim_host_service":{"enabled":true,"address":"192.168.0.4","port":10040,'
         '"heartbeat_interval_s":1.0,"heartbeat_timeout_s":3.0},'
         '"digital_twin":{"address":"-","port":10020},'
-        '"festo_valve0_side":{"platform_v2":"right","chair_v3":"left",'
+        '"festo_valve0_side":{"platform_v2":"right","chair_v3":"right",'
         '"chair_v2":"left","Falcon":"right"}}'
     )
     canonical_before = canonical.read_bytes()

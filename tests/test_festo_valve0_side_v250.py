@@ -1,4 +1,4 @@
-# test_festo_valve0_side_v250.py ver 2
+# test_festo_valve0_side_v250.py ver 3
 """Machine-local Festo valve-0 side geometry normalisation."""
 
 from pathlib import Path
@@ -28,7 +28,7 @@ def backend(monkeypatch, module, side=None):
     "module,side,supported",
     [
         ("kinematics.cfg_SuspendedPlatformMdx", "right", True),
-        ("kinematics.cfg_SuspendedChairV3", "left", True),
+        ("kinematics.cfg_SuspendedChairV3", "right", True),
         ("kinematics.cfg_SuspendedChair", "left", False),
         ("kinematics.cfg_SuspendedChairFalcon", "right", False),
     ],
@@ -41,7 +41,7 @@ def test_matching_valve0_side_is_exact_geometry_noop(monkeypatch, module, side, 
     old = backend(monkeypatch, module)
     current = backend(monkeypatch, module, side)
 
-    assert current.channel_to_pair == tuple(range(6))
+    assert current.channel_to_pair == old.channel_to_pair
     assert current.festo_valve0_side == side
     np.testing.assert_array_equal(current.k.base_coords, current.cfg.base_coords)
     np.testing.assert_array_equal(current.k.platform_local_coords, current.cfg.platform_coords)

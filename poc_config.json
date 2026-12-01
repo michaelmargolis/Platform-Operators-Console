@@ -1,10 +1,10 @@
 {
-  "_file_version": "poc_config.json ver 9",
+  "_file_version": "poc_config.json ver 10",
   "selected_sim": "nolimits2",
   "selected_platform": "chair_v3",
   "festo_valve0_side": {
     "platform_v2": "right",
-    "chair_v3": "left",
+    "chair_v3": "right",
     "chair_v2": "left",
     "Falcon": "right"
   },

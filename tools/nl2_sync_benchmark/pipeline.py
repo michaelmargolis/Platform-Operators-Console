@@ -1,4 +1,4 @@
-# pipeline.py ver 2
+# pipeline.py ver 3
 """Run production hot-path implementations with in-memory IO substitutes.
 
 No POC QObject/GUI or hardware constructor is created. Setup, load/reset,
@@ -188,7 +188,7 @@ class Pipeline:
         t5=real_time.perf_counter_ns()
         if self.twin.enabled:
             cfg=self.backend.cfg
-            lengths=self.backend.muscle_lengths
+            lengths=self.backend.channel_muscle_lengths
             self.twin.send_snapshot(platform=self.sim.platform_key,platform_state='ACTIVATED',
                 geometry_id=self.backend.geometry_id,channel_to_pair=self.backend.channel_to_pair,
                 simulator_state=sample.state.name,telemetry_valid=sample.telemetry_valid,

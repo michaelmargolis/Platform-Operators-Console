@@ -1,4 +1,4 @@
-#platform_controller.py  ver 22
+#platform_controller.py  ver 23
 from __future__ import annotations
 
 import logging
@@ -17,7 +17,7 @@ class SopPlatformBackend:
 
     SOP's runtime path is:
         normalized transform -> Kinematics.norm_to_real()/muscle_lengths()
-        -> MuscleOutput.set_muscle_lengths()
+        -> map cfg pairs to Festo channels -> MuscleOutput.set_muscle_lengths()
         -> DistanceToPressure.muscle_length_to_pressure()
         -> Festo.send_pressures()
 
@@ -82,6 +82,11 @@ class SopPlatformBackend:
         )
 
     @property
+    def channel_muscle_lengths(self):
+        """Return the current cfg-pair lengths in physical Festo channel order."""
+        return tuple(self.muscle_lengths[pair] for pair in self.channel_to_pair)
+
+    @property
     def sent_pressures(self):
         return tuple(self.muscle_output.sent_pressures)
 
@@ -102,7 +107,7 @@ class SopPlatformBackend:
 
     def _apply_lengths(self, muscle_lengths) -> None:
         self.muscle_lengths = list(muscle_lengths)
-        self.muscle_output.set_muscle_lengths(self.muscle_lengths)
+        self.muscle_output.set_muscle_lengths(self.channel_muscle_lengths)
 
     def _floor_clearance_for_real_transform(self, transform: Sequence[float]):
         """Return calculated underside-to-floor clearance in mm.

@@ -1,4 +1,4 @@
-#test_config_store.py  ver 11
+#test_config_store.py  ver 12
 import json
 
 import pytest
@@ -12,7 +12,7 @@ CANONICAL = {
     "selected_platform": "platform_v2",
     "festo_valve0_side": {
         "platform_v2": "right",
-        "chair_v3": "left",
+        "chair_v3": "right",
         "chair_v2": "left",
         "Falcon": "right",
     },
@@ -265,11 +265,13 @@ def test_deferred_saved_platform_fails_without_changing_local_settings(tmp_path,
     assert local.read_bytes() == saved
 
 
-def test_right_side_chair_configuration_fails_until_supported(tmp_path):
+def test_left_side_chair_configuration_fails_without_modifying_local_file(tmp_path):
     canonical = tmp_path / "poc_config.json"
     local = tmp_path / "poc_config_local.json"
     write_config(canonical, CANONICAL)
-    sides = dict(CANONICAL["festo_valve0_side"], chair_v3="right")
+    sides = dict(CANONICAL["festo_valve0_side"], chair_v3="left")
     write_config(local, dict(CANONICAL, selected_platform="chair_v3", festo_valve0_side=sides))
-    with pytest.raises(RuntimeError, match="requires rider-left Festo valve 0"):
+    saved = local.read_bytes()
+    with pytest.raises(RuntimeError, match="requires rider-right Festo valve 0"):
         ConfigStore(canonical)
+    assert local.read_bytes() == saved

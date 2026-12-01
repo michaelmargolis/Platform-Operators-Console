@@ -1,4 +1,4 @@
-#test_parking_poc.py  ver 3
+#test_parking_poc.py  ver 4
 """PocCore lifecycle tests, with physical output replaced by a recording backend."""
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -56,7 +56,7 @@ class Config:
             "selected_platform": "chair_v3",
             "sim_host_service": {"enabled": False},
             "digital_twin": {"address": "-"},
-            "festo_valve0_side": {"chair_v3": "left"},
+            "festo_valve0_side": {"chair_v3": "right"},
         }.get(name, default)
 
 @pytest.fixture
