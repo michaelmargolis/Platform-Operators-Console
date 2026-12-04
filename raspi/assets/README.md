@@ -1,4 +1,4 @@
-#README.md  ver 3
+#README.md  ver 4
 
 # POC Raspberry Pi display assets
 
@@ -9,7 +9,7 @@ for the supported test and target panels.
 
 - `*_800x480.png`: original Raspberry Pi 7-inch touch display
 - `*_1280x720.png`: Raspberry Pi Touch Display 2
-- `*_1280x800.png`: Waveshare 10.1-inch DSI display
+- `*_1280x800.png`: legacy Waveshare 10.1-inch artwork (retained; not a supported installer mode)
 
 The Raspberry Pi Touch Display 2 boot theme additionally uses:
 
@@ -20,14 +20,19 @@ Keep these filenames when replacing the artwork. Use non-interlaced,
 8-bit RGB or RGBA PNG files. Keep important content at least 40 pixels from the
 edge.
 
-Install the Touch Display 2 splash and wallpaper from the live runtime with:
+Install or refresh the common Plymouth splash from the live runtime with:
 
 ```bash
 sudo ./raspi/install-display-assets.sh --user poc
 ```
 
-The script validates the Touch 2 splash and wallpaper dimensions, installs the
-`poc` Plymouth theme, forces Plymouth `DeviceScale=1`, rebuilds the initramfs
-and applies the wallpaper. The splash is drawn at `(0,0)` without scaling on
-the native 720 x 1280 boot canvas. Desktop and touch rotation are separate and
-are handled by the `kanshi` profile installed by `setup-console.sh`.
+The `poc-common` theme clones the installed stock Pi `pix` script and image.
+On the 720 x 1280 native Touch 2 canvas it draws the pre-rotated POC artwork at
+`(0,0)` without scaling; other canvases use the stock Pi renderer. It sets
+Plymouth `DeviceScale=1` and the portable initramfs override `MODULES=most`,
+then rebuilds all existing initramfs images. The original theme and previous
+configuration are retained for recovery. Desktop and touch rotation are
+independent and are handled by `display_config.py` at graphical login; the
+1280 x 720 landscape wallpaper is fitted at login when PCManFM is running.
+Use `sudo ./raspi/install-display-assets.sh --repair` if an OS update resets
+the selected Plymouth theme. Reboot manually. See `raspi/README.md` for details.

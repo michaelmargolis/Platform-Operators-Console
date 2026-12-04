@@ -1,373 +1,248 @@
 #!/bin/bash
-# setup-console.sh  ver 15
+# setup-console.sh  ver 16
 set -euo pipefail
-
 APP_USER="${SUDO_USER:-}"
-DISPLAY_MODE="auto"
+MODE=""
 DO_FULL_UPGRADE=0
+NO_PACKAGE_CHANGE=0
+ALLOW_VERSION_MISMATCH=0
 
 is_ssh_session() {
     if [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_CLIENT:-}" || -n "${SSH_TTY:-}" ]]; then
         return 0
     fi
-
-    # sudo can discard the SSH environment. Walk the process ancestry so an
-    # installer launched as "sudo ./raspi/setup-console.sh" is still safe.
-    local pid="${PPID:-0}"
-    local command_name parent_pid
+    # sudo may discard the SSH environment. Check the process ancestry too.
+    local pid="${PPID:-0}" command_name parent_pid
     while [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)); do
         command_name="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
-        if [[ "$command_name" == "sshd" || "$command_name" == sshd:* ]]; then
-            return 0
-        fi
-        parent_pid="$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || true)"
-        [[ "$parent_pid" =~ ^[0-9]+$ ]] || break
-        [[ "$parent_pid" != "$pid" ]] || break
+        if [[ "$command_name" == "sshd" || "$command_name" == sshd:* ]]; then return 0; fi
+        parent_pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
+        [[ "$parent_pid" =~ ^[0-9]+$ && "$parent_pid" != "$pid" ]] || break
         pid="$parent_pid"
     done
     return 1
 }
-
 usage() {
-    cat <<'EOF'
-Usage: sudo ./raspi/setup-console.sh [options]
+    cat <<'USAGE'
+POC common-display installer (repository release v255).
+Usage: sudo ./raspi/setup-console.sh --mode production|test [options]
 
-Options:
-  --user NAME                  desktop user that will run POC
-  --display auto               HDMI or firmware-detected display (default)
-  --display touch2-7           7-inch Raspberry Pi Touch Display 2
-  --display waveshare-10.1     project Waveshare 10.1-inch DSI overlay
-  --full-upgrade               install all current OS updates first
-  -h, --help                   show this help
+  --mode production  configure persistent platform Ethernet and POC autostart
+  --mode test        preserve existing networking; install only Test Poc launcher
+  --user NAME        desktop user (default: invoking sudo user)
+  --no-package-change  verify dependencies; fail if missing; never invoke apt
+  --allow-version-mismatch  test mode only: warn on version discrepancies
+  --full-upgrade     explicitly request OS full upgrade (not recommended for test)
+  -h, --help         show this help
 
-Run this from the root of the complete PlatformOperatorsConsole tree on a
-fresh, current Raspberry Pi OS 64-bit Desktop installation.
-EOF
+Both modes support the original Touch Display and 7-inch Touch Display 2 with
+firmware auto-detection. HDMI is left unrotated. No Waveshare-specific mode.
+Run from a complete POC tree, normally /home/poc/Runtime, with the platform
+made safe and POC and Visualizer closed. This script does not reboot.
+USAGE
 }
-
 while (($#)); do
     case "$1" in
-        --user)
-            [[ $# -ge 2 ]] || { echo "ERROR: --user requires a name" >&2; exit 2; }
-            APP_USER="$2"
-            shift 2
-            ;;
-        --display)
-            [[ $# -ge 2 ]] || { echo "ERROR: --display requires a mode" >&2; exit 2; }
-            DISPLAY_MODE="$2"
-            shift 2
-            ;;
-        --full-upgrade)
-            DO_FULL_UPGRADE=1
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "ERROR: unknown option: $1" >&2
-            usage >&2
-            exit 2
-            ;;
+        --mode) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; MODE="$2"; shift 2 ;;
+        --user) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; APP_USER="$2"; shift 2 ;;
+        --no-package-change) NO_PACKAGE_CHANGE=1; shift ;;
+        --allow-version-mismatch) ALLOW_VERSION_MISMATCH=1; shift ;;
+        --full-upgrade) DO_FULL_UPGRADE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
-
-if [[ $EUID -ne 0 ]]; then
-    echo "ERROR: run this installer with sudo" >&2
-    exit 1
+if [[ "$MODE" != production && "$MODE" != test ]]; then
+    echo 'ERROR: explicitly select --mode production or --mode test.' >&2; exit 2
 fi
-if [[ "$DISPLAY_MODE" != "auto" && "$DISPLAY_MODE" != "touch2-7" && "$DISPLAY_MODE" != "waveshare-10.1" ]]; then
-    echo "ERROR: display mode must be auto, touch2-7 or waveshare-10.1" >&2
-    exit 2
+if ((NO_PACKAGE_CHANGE && DO_FULL_UPGRADE)); then
+    echo 'ERROR: --no-package-change and --full-upgrade are mutually exclusive.' >&2; exit 2
 fi
-if [[ ! -r /proc/device-tree/model ]] || ! tr -d '\0' </proc/device-tree/model | grep -q "Raspberry Pi"; then
-    echo "ERROR: this installer must run on a Raspberry Pi" >&2
-    exit 1
+if ((ALLOW_VERSION_MISMATCH)) && [[ "$MODE" != test ]]; then
+    echo 'ERROR: --allow-version-mismatch is permitted only with --mode test.' >&2; exit 2
 fi
-if [[ ! -r /etc/os-release ]]; then
-    echo "ERROR: cannot identify the operating system" >&2
-    exit 1
+if [[ $EUID -ne 0 ]]; then echo 'ERROR: run with sudo.' >&2; exit 1; fi
+if [[ ! -r /proc/device-tree/model ]] || ! tr -d '\0' </proc/device-tree/model | grep -q 'Raspberry Pi'; then
+    echo 'ERROR: this installer must run on a Raspberry Pi.' >&2; exit 1
 fi
 . /etc/os-release
-if [[ "${ID:-}" != "raspbian" && "${ID:-}" != "debian" ]]; then
-    echo "ERROR: Raspberry Pi OS is required (found ${PRETTY_NAME:-unknown})" >&2
-    exit 1
-fi
-if [[ -z "$APP_USER" || "$APP_USER" == "root" ]] || ! id "$APP_USER" >/dev/null 2>&1; then
-    echo "ERROR: use --user NAME to specify the existing desktop user" >&2
-    exit 1
+if [[ "${ID:-}" != raspbian && "${ID:-}" != debian ]]; then echo 'ERROR: Raspberry Pi OS required.' >&2; exit 1; fi
+if [[ "$(dpkg --print-architecture)" != arm64 ]]; then echo 'ERROR: use Raspberry Pi OS 64-bit.' >&2; exit 1; fi
+if [[ -z "$APP_USER" || "$APP_USER" == root ]] || ! id "$APP_USER" >/dev/null 2>&1; then
+    echo 'ERROR: specify the desktop user with --user NAME.' >&2; exit 1
 fi
 APP_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)"
-if [[ -z "$APP_HOME" || ! -d "$APP_HOME" ]]; then
-    echo "ERROR: home directory not found for $APP_USER" >&2
-    exit 1
-fi
+[[ -d "$APP_HOME" && "$APP_HOME" != / ]] || { echo 'ERROR: invalid user home.' >&2; exit 1; }
 APP_DIR="$APP_HOME/Runtime"
-
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-if [[ ! -f "$SOURCE_DIR/poc.py" || ! -f "$SOURCE_DIR/version_check.py" ]]; then
-    echo "ERROR: installer is not inside a complete POC source tree" >&2
+for file in poc.py version_check.py app_versions.py file_versions.txt runtime_dependencies.txt \
+    poc_config.json raspi/network-config.conf \
+    raspi/configure-network.sh raspi/network_check.py raspi/install-desktop-launcher.sh \
+    raspi/install-test-poc-launcher.sh raspi/start-test-poc.sh raspi/test-poc-network-helper.sh \
+    raspi/configure-display.sh raspi/display_config.py raspi/install-display-assets.sh \
+    raspi/assets/splash/poc_splash_touch2_boot.png raspi/assets/wallpaper/poc_wallpaper_1280x720.png \
+    tests/test_common_display.py; do
+    [[ -f "$SOURCE_DIR/$file" ]] || { echo "ERROR: incomplete source tree: missing $file" >&2; exit 1; }
+done
+
+echo "Installing POC configuration: $MODE, user $APP_USER"
+if [[ "$MODE" == test ]]; then
+    echo 'Saved NetworkManager profiles and Wi-Fi settings will not be modified.'
+    echo 'Test mode does not undo any earlier permanent production networking.'
+fi
+
+installed() {
+    [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" == 'install ok installed' ]]
+}
+PACKAGES=(kanshi wlr-randr plymouth plymouth-themes python3 python3-numpy python3-pyqt5
+          python3-pyqtgraph python3-serial python3-pytest raspi-config)
+MISSING=()
+for package in "${PACKAGES[@]}"; do
+    if ! installed "$package"; then MISSING+=("$package"); fi
+done
+NEED_GPIO=0
+if ! installed python3-rpi-lgpio && ! installed python3-rpi.gpio; then NEED_GPIO=1; fi
+if ((NO_PACKAGE_CHANGE)) && ((${#MISSING[@]} || NEED_GPIO)); then
+    printf 'ERROR: missing packages: %s\n' "${MISSING[*]}"
+    ((NEED_GPIO == 0)) || echo 'Missing either python3-rpi-lgpio or python3-rpi.gpio.'
+    echo 'No apt operations performed. Re-run without --no-package-change only if dependency installation is approved.'
     exit 1
 fi
-
-echo "Installing POC for user $APP_USER from $SOURCE_DIR"
-apt-get update
-if ((DO_FULL_UPGRADE)); then
-    DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
-fi
-
-PACKAGES=(
-    kanshi
-    plymouth
-    plymouth-themes
-    python3
-    python3-numpy
-    python3-pyqt5
-    python3-pyqtgraph
-    python3-serial
-    python3-pytest
-    raspi-config
-)
-if apt-cache show python3-rpi-lgpio >/dev/null 2>&1; then
-    PACKAGES+=(python3-rpi-lgpio)
-elif apt-cache show python3-rpi.gpio >/dev/null 2>&1; then
-    PACKAGES+=(python3-rpi.gpio)
+if ((DO_FULL_UPGRADE || NEED_GPIO || ${#MISSING[@]})); then
+    apt-get update
+    if ((DO_FULL_UPGRADE)); then
+        DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
+        MISSING=()
+        for package in "${PACKAGES[@]}"; do
+            if ! installed "$package"; then MISSING+=("$package"); fi
+        done
+        NEED_GPIO=0
+        if ! installed python3-rpi-lgpio && ! installed python3-rpi.gpio; then NEED_GPIO=1; fi
+    fi
+    if ((NEED_GPIO)); then
+        if apt-cache show python3-rpi-lgpio >/dev/null 2>&1; then MISSING+=(python3-rpi-lgpio)
+        elif apt-cache show python3-rpi.gpio >/dev/null 2>&1; then MISSING+=(python3-rpi.gpio)
+        else echo 'ERROR: no Raspberry Pi GPIO compatibility package available.' >&2; exit 1; fi
+    fi
+    if ((${#MISSING[@]})); then DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING[@]}"; fi
 else
-    echo "ERROR: no Raspberry Pi OS GPIO compatibility package is available" >&2
-    exit 1
+    echo 'All required packages already installed; apt update/install skipped.'
 fi
-DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}"
 
 install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR"
 if [[ "$SOURCE_DIR" != "$APP_DIR" ]]; then
-    SAVED_POC_LOCAL=""
-    SAVED_NETWORK_CONFIG=""
+    # Preserve local configuration and telemetry exactly as the existing installer.
+    # Run from Runtime normally; this branch retains staging-tree compatibility.
+    SAVED="$(mktemp -d)"
+    trap 'echo "Installation interrupted; saved local files retained in $SAVED" >&2' EXIT
     if [[ -f "$APP_DIR/poc_config_local.json" ]]; then
-        SAVED_POC_LOCAL="$(mktemp)"
-        cp -a "$APP_DIR/poc_config_local.json" "$SAVED_POC_LOCAL"
+        cp -a "$APP_DIR/poc_config_local.json" "$SAVED/poc_config_local.json"
     elif [[ -f "$APP_DIR/poc_config.json" ]]; then
-        # First migration from pre-v249: the old tracked file may contain
-        # machine-specific values. Preserve it as the new local runtime config;
-        # the source tree's poc_config.json remains the canonical template.
-        SAVED_POC_LOCAL="$(mktemp)"
-        cp -a "$APP_DIR/poc_config.json" "$SAVED_POC_LOCAL"
+        cp -a "$APP_DIR/poc_config.json" "$SAVED/poc_config_local.json"
     fi
     if [[ -f "$APP_DIR/raspi/network-config.conf" ]]; then
-        SAVED_NETWORK_CONFIG="$(mktemp)"
-        cp -a "$APP_DIR/raspi/network-config.conf" "$SAVED_NETWORK_CONFIG"
+        cp -a "$APP_DIR/raspi/network-config.conf" "$SAVED/network-config.conf"
     fi
-    SAVED_TELEMETRY="$(mktemp -d)"
     for sim in nolimits2 spacecoaster xplane; do
         local_ini="sims/$sim/telemetry_config_local.ini"
         if [[ -f "$APP_DIR/$local_ini" ]]; then
-            mkdir -p "$SAVED_TELEMETRY/sims/$sim"
-            cp -a "$APP_DIR/$local_ini" "$SAVED_TELEMETRY/$local_ini"
+            mkdir -p "$SAVED/sims/$sim"
+            cp -a "$APP_DIR/$local_ini" "$SAVED/$local_ini"
         fi
     done
     cp -a "$SOURCE_DIR/." "$APP_DIR/"
     for sim in nolimits2 spacecoaster xplane; do
         local_ini="sims/$sim/telemetry_config_local.ini"
-        if [[ -f "$SAVED_TELEMETRY/$local_ini" ]]; then
-            cp -a "$SAVED_TELEMETRY/$local_ini" "$APP_DIR/$local_ini"
-        else
-            rm -f "$APP_DIR/$local_ini"
-        fi
+        if [[ -f "$SAVED/$local_ini" ]]; then cp -a "$SAVED/$local_ini" "$APP_DIR/$local_ini"
+        else rm -f "$APP_DIR/$local_ini"; fi
     done
-    rm -rf "$SAVED_TELEMETRY"
-    if [[ -n "$SAVED_POC_LOCAL" ]]; then
-        cp -a "$SAVED_POC_LOCAL" "$APP_DIR/poc_config_local.json"
-        rm -f "$SAVED_POC_LOCAL"
-    fi
-    if [[ -n "$SAVED_NETWORK_CONFIG" ]]; then
-        cp -a "$SAVED_NETWORK_CONFIG" "$APP_DIR/raspi/network-config.conf"
-        rm -f "$SAVED_NETWORK_CONFIG"
-    fi
+    if [[ -f "$SAVED/poc_config_local.json" ]]; then cp -a "$SAVED/poc_config_local.json" "$APP_DIR/poc_config_local.json"; fi
+    if [[ -f "$SAVED/network-config.conf" ]]; then cp -a "$SAVED/network-config.conf" "$APP_DIR/raspi/network-config.conf"; fi
+    rm -rf "$SAVED"
+    trap - EXIT
 fi
 find "$APP_DIR" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$APP_DIR" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
-chmod +x \
-    "$APP_DIR/raspi/setup-console.sh" \
-    "$APP_DIR/raspi/start_console.sh" \
-    "$APP_DIR/raspi/switch-to-runtime.sh" \
-    "$APP_DIR/raspi/install-display-assets.sh" \
-    "$APP_DIR/raspi/install-desktop-launcher.sh" \
-    "$APP_DIR/raspi/configure-network.sh"
-
-CONFIG_FILE=""
-for candidate in /boot/firmware/config.txt /boot/config.txt; do
-    if [[ -f "$candidate" ]]; then
-        CONFIG_FILE="$candidate"
-        break
-    fi
-done
-if [[ -z "$CONFIG_FILE" ]]; then
-    echo "ERROR: Raspberry Pi boot config.txt was not found" >&2
-    exit 1
-fi
-
-CONFIG_TEMP="$(mktemp "${CONFIG_FILE}.poc.XXXXXX")"
-trap 'rm -f "$CONFIG_TEMP"' EXIT
-awk '
-    function flush_all() {
-        if (pending_all) {
-            print "[all]"
-            pending_all = 0
-        }
-    }
-
-    /^# BEGIN POC (DISPLAY|POE FAN|BOOT CONFIG)$/ {
-        # Older installers placed [all] immediately before the managed block.
-        pending_all = 0
-        in_poc_block = 1
-        next
-    }
-    in_poc_block {
-        if ($0 ~ /^# END POC (DISPLAY|POE FAN|BOOT CONFIG)$/) {
-            in_poc_block = 0
-        }
-        next
-    }
-    /^\[all\]$/ {
-        # Buffer section headers so a legacy header before a POC block can be
-        # discarded. Consecutive empty [all] sections collapse to one.
-        pending_all = 1
-        next
-    }
-    /^# Aggressive cooling for official Raspberry Pi PoE or PoE\+ HAT$/ {
-        next
-    }
-    /^dtparam=poe_fan_temp[0-3]=/ {
-        next
-    }
-    /^display_auto_detect=/ {
-        next
-    }
-    /^dtoverlay=vc4-kms-dsi-ili9881-7inch(,.*)?$/ {
-        next
-    }
-    /^dtoverlay=vc4-kms-dsi-waveshare-panel,10_1_inch(,.*)?$/ {
-        next
-    }
-    {
-        flush_all()
-        print
-    }
-' "$CONFIG_FILE" >"$CONFIG_TEMP"
-cp "$CONFIG_TEMP" "$CONFIG_FILE"
-
-{
-    echo "# BEGIN POC BOOT CONFIG"
-    echo "[all]"
-    case "$DISPLAY_MODE" in
-        auto)
-            echo "display_auto_detect=1"
-            ;;
-        touch2-7)
-            echo "dtoverlay=vc4-kms-dsi-ili9881-7inch"
-            ;;
-        waveshare-10.1)
-            echo "display_auto_detect=1"
-            echo "dtoverlay=vc4-kms-dsi-waveshare-panel,10_1_inch"
-            ;;
-    esac
-    echo "# Aggressive cooling for official Raspberry Pi PoE or PoE+ HAT"
-    echo "dtparam=poe_fan_temp0=30000,poe_fan_temp0_hyst=2000"
-    echo "dtparam=poe_fan_temp1=35000,poe_fan_temp1_hyst=2000"
-    echo "dtparam=poe_fan_temp2=40000,poe_fan_temp2_hyst=2000"
-    echo "dtparam=poe_fan_temp3=45000,poe_fan_temp3_hyst=2000"
-    echo "# END POC BOOT CONFIG"
-} >>"$CONFIG_FILE"
-rm -f "$CONFIG_TEMP"
-trap - EXIT
-
-AUTOSTART_DIR="$APP_HOME/.config/autostart"
-install -d -o "$APP_USER" -g "$APP_USER" "$AUTOSTART_DIR"
-cat >"$AUTOSTART_DIR/poc.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Platform Operators Console
-Comment=Start POC in appliance mode
-Exec=$APP_DIR/raspi/start_console.sh
-Terminal=false
-X-GNOME-Autostart-enabled=true
-EOF
-chown "$APP_USER:$APP_USER" "$AUTOSTART_DIR/poc.desktop"
-
-DESKTOP_LAUNCHER="$("$APP_DIR/raspi/install-desktop-launcher.sh" --user "$APP_USER")"
-
-KANSHI_DIR="$APP_HOME/.config/kanshi"
-KANSHI_CONFIG="$KANSHI_DIR/config"
-install -d -o "$APP_USER" -g "$APP_USER" "$KANSHI_DIR"
-KANSHI_TEMP="$(mktemp)"
-trap 'rm -f "$KANSHI_TEMP"' EXIT
-if [[ "$DISPLAY_MODE" == "touch2-7" ]]; then
-    if [[ -f "$KANSHI_CONFIG" && ! -f "$KANSHI_CONFIG.before-poc" ]]; then
-        cp -a "$KANSHI_CONFIG" "$KANSHI_CONFIG.before-poc"
-        chown "$APP_USER:$APP_USER" "$KANSHI_CONFIG.before-poc"
-    fi
-    cat >"$KANSHI_TEMP" <<'EOF'
-# BEGIN POC TOUCH2 ROTATION
-profile poc-touch2 {
-    output DSI-1 enable transform 90
-}
-# END POC TOUCH2 ROTATION
-EOF
-elif [[ -f "$KANSHI_CONFIG" ]]; then
-    awk '
-        /^# BEGIN POC TOUCH2 ROTATION$/ { in_poc_block = 1; next }
-        /^# END POC TOUCH2 ROTATION$/ { in_poc_block = 0; next }
-        !in_poc_block { print }
-    ' "$KANSHI_CONFIG" >"$KANSHI_TEMP"
-else
-    : >"$KANSHI_TEMP"
-fi
-install -o "$APP_USER" -g "$APP_USER" -m 644 "$KANSHI_TEMP" "$KANSHI_CONFIG"
-rm -f "$KANSHI_TEMP"
-trap - EXIT
-
+chmod +x "$APP_DIR"/raspi/*.sh
 usermod -aG gpio,video,input,render,dialout "$APP_USER"
-raspi-config nonint do_boot_behaviour B4
 
-if [[ "$DISPLAY_MODE" == "touch2-7" ]]; then
-    echo "Installing Touch Display 2 splash and wallpaper..."
-    "$APP_DIR/raspi/install-display-assets.sh" --user "$APP_USER"
+# The override only relaxes repository-wide validation, not required files.
+# Check the declared POC dependency inventory, excluding Analyzer-only files.
+runuser -u "$APP_USER" -- python3 - "$APP_DIR" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root))
+from app_versions import load_runtime_dependencies
+required = [item.path for item in load_runtime_dependencies(root) if "poc" in item.apps]
+if not required:
+    raise SystemExit("ERROR: no POC runtime dependency entries")
+missing = [path for path in required if not (root / path).is_file()]
+if missing:
+    raise SystemExit("ERROR: missing POC runtime files:\n" + "\n".join(missing))
+print(f"POC runtime file inventory: {len(required)} dependencies present")
+PY
+if ! runuser -u "$APP_USER" -- python3 "$APP_DIR/version_check.py"; then
+    if ((ALLOW_VERSION_MISMATCH)); then
+        echo 'WARNING: repository version check failed; continuing test installation only.' >&2
+    else
+        echo 'ERROR: repository version check failed.' >&2; exit 1
+    fi
 fi
-
-NETWORK_DEFERRED=0
-if is_ssh_session; then
-    NETWORK_DEFERRED=1
-    echo "SSH session detected; preparing POC network profiles without interrupting the connection..."
-    "$APP_DIR/raspi/configure-network.sh" --defer-activation
+# Display regressions are mandatory; a present test failure remains fatal.
+runuser -u "$APP_USER" -- python3 -m pytest -q "$APP_DIR/tests/test_common_display.py"
+if [[ -f "$APP_DIR/tests/test_physical_controls.py" ]]; then
+    runuser -u "$APP_USER" -- python3 -m pytest -q "$APP_DIR/tests/test_physical_controls.py"
+elif ((ALLOW_VERSION_MISMATCH)); then
+    echo 'WARNING: physical-control regression file absent; not tested.' >&2
 else
-    echo "Configuring POC Ethernet roles..."
-    "$APP_DIR/raspi/configure-network.sh"
+    echo 'ERROR: tests/test_physical_controls.py missing.' >&2; exit 1
 fi
-
-echo "Validating installed POC tree..."
-runuser -u "$APP_USER" -- python3 "$APP_DIR/version_check.py"
-runuser -u "$APP_USER" -- python3 -m pytest -q "$APP_DIR/tests/test_physical_controls.py"
 runuser -u "$APP_USER" -- python3 - <<'PY'
 import RPi.GPIO
 from PyQt5 import QtCore, QtWidgets
 import numpy
 import pyqtgraph
 import serial
-print("POC Python imports OK")
+print('POC Python imports OK')
 PY
 
+DISPLAY_ARGS=()
+if [[ "$MODE" == production ]]; then DISPLAY_ARGS=(--poe-cooling); fi
+"$APP_DIR/raspi/configure-display.sh" --user "$APP_USER" "${DISPLAY_ARGS[@]}"
+
+if [[ "$MODE" == test ]]; then
+    # No configure-network, Wi-Fi toggle or permanent NetworkManager changes.
+    runuser -u "$APP_USER" -- python3 "$APP_DIR/raspi/display_config.py" --set-role test
+    "$APP_DIR/raspi/install-test-poc-launcher.sh" --user "$APP_USER"
+    echo 'Test mode: POC autostart disabled; existing Visualizer entries retained.'
+    echo 'Test mode retains the existing desktop login policy; enable desktop autologin if necessary.'
+else
+    if is_ssh_session; then
+        echo 'SSH detected: preparing permanent network profiles for next boot.'
+        "$APP_DIR/raspi/configure-network.sh" --defer-activation
+    else
+        "$APP_DIR/raspi/configure-network.sh"
+    fi
+    raspi-config nonint do_boot_behaviour B4
+    runuser -u "$APP_USER" -- python3 "$APP_DIR/raspi/display_config.py" --set-role production
+    "$APP_DIR/raspi/install-desktop-launcher.sh" --user "$APP_USER"
+    # Revoke only the exact rule installed for this user. Leave unrelated rules
+    # and the inert root-owned helper intact; do not delete a different user's rule.
+    rule=/etc/sudoers.d/poc-test-poc-network
+    if [[ -f "$rule" && ! -L "$rule" ]]; then
+        if cmp -s "$rule" <(printf '# Managed by POC install-test-poc-launcher.sh\n%s ALL=(root) NOPASSWD: /usr/local/libexec/poc-test-network-helper\n' "$APP_USER"); then
+            rm "$rule"
+            echo 'Removed Test Poc passwordless network permission for production.'
+        else
+            echo "WARNING: review existing $rule manually; not an exact managed rule for $APP_USER." >&2
+        fi
+    fi
+fi
+
 echo
-echo "POC installation completed."
-echo "Display mode: $DISPLAY_MODE"
-echo "Application:  $APP_DIR"
-echo "Launcher:     $DESKTOP_LAUNCHER"
-echo "Logs:         $APP_HOME/.local/state/poc/poc.log"
-if [[ "$DISPLAY_MODE" == "touch2-7" ]]; then
-    echo "Touch 2:      desktop transform 90; Plymouth DeviceScale 1"
-fi
-if ((NETWORK_DEFERRED)); then
-    echo "Network:      profiles prepared; current connections remain active until reboot"
-fi
-echo "Reboot when ready: sudo reboot"
+printf 'POC common-display installation complete.\nRole: %s\nRuntime: %s\n' "$MODE" "$APP_DIR"
+echo "Display diagnostics: python3 $APP_DIR/raspi/display_config.py --report"
+echo 'Reboot manually when ready.'

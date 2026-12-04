@@ -1,4 +1,4 @@
-#POC_Raspberry_Pi_Technician_Guide.md  ver 15
+#POC_Raspberry_Pi_Technician_Guide.md  ver 16
 
 # POC Raspberry Pi Technician Guide
 ## 1. Raspberry Pi environment
@@ -13,7 +13,7 @@ is installed at:
 
 After transfer, `/home/poc/Runtime/poc.py` must exist directly; do not leave an
 extra `PlatformOperatorsConsole` directory level inside Runtime.
-POC starts full screen after desktop login. When the platform is fully
+In production mode POC starts full screen after desktop login. When the platform is fully
 deactivated, press **Escape** to close it and return to the desktop. Exit is
 refused while the platform is active or transitioning. The startup entry calls
 `raspi/start_console.sh`; the runtime log is:
@@ -25,12 +25,13 @@ refused while the platform is active or transitioning. The startup entry calls
 POC is a desktop-autostart application, not a system service. Application code,
 configuration and normal updates remain under `/home/poc/Runtime`; `/opt/poc`
 is not the live runtime.
-HDMI normally uses automatic display detection. The project's 7-inch Raspberry
-Pi Touch Display 2 uses the explicit `touch2-7` installer mode; firmware
-autodetection intermittently lost the DSI connector after warm reboot on the
-test Pi 3B+. The explicit overlay passed 30 consecutive warm reboots. The
-Waveshare 10.1-inch DSI panel has its own explicit installer option. At
-800 x 480 or below, the compact interface provides Ride Control, Input Control,
+Both official Raspberry Pi Touch Displays (800 x 480 and 720 x 1280 native)
+and generic HDMI use firmware auto-detection. The common display helper applies
+normal orientation to the original Touch and transform 90 to the 7-inch Touch 2.
+The former Waveshare-specific and explicit Touch 2 installer modes are retired.
+Single-display operation is the target; mixed DSI/HDMI is not qualified.
+Extended Touch 2 warm-reboot qualification on Pi 3B/3B+ remains required.
+At 800 x 480 or below, the compact interface provides Ride Control, Input Control,
 Platform Output, Platform Selection and Debug; Transform Viewer is not
 available at compact resolution. The standard interface is used at 1280 x 720
 and 1280 x 800.
@@ -55,52 +56,72 @@ required for this setting.
 ## 2. Software installation and updating
 ### Fresh installation
 
-Start with a fresh, current Raspberry Pi OS 64-bit Desktop image. Extract the
+Start with a current or qualified working Raspberry Pi OS 64-bit Desktop
+(labwc/Wayland) image. Back up the boot media and keep motion safely disabled.
+Close POC and Visualizer before installation. Extract the
 complete package on the maintenance PC and upload its complete contents to:
 
 ```text
 /home/poc/Runtime
 ```
 
-For the initial installation, run:
+Select the installation role explicitly. For a production console:
 
 ```bash
 cd /home/poc/Runtime
 chmod u+x raspi/*.sh
-sudo ./raspi/setup-console.sh --display auto
+sudo ./raspi/setup-console.sh --mode production
 ```
 
-Use this for the project's 7-inch Raspberry Pi Touch Display 2:
-
-```bash
-sudo ./raspi/setup-console.sh --display touch2-7
-```
-Use this instead only for the confirmed Waveshare 10.1-inch DSI panel:
+For a Visualizer/development console that must retain its networking:
 
 ```bash
-sudo ./raspi/setup-console.sh --display waveshare-10.1
+sudo ./raspi/setup-console.sh --mode test
 ```
-The installer adds the required packages and user groups, configures the live
-tree in `/home/poc/Runtime`, enables desktop autologin, creates POC autostart and adds
-an executable **Platform Operators Console** icon to the user's configured
-Desktop directory. In
-`touch2-7` mode it also installs the persistent landscape transform, wallpaper
-and Plymouth splash. It configures both Ethernet roles using the configured
-interface names; no Ethernet MAC address is stored or matched. If Wi-Fi is
-enabled, the technician is prompted to disable it. Local setup activates the
-new profiles immediately; setup over SSH defers activation and any requested
-Wi-Fi shutdown until reboot, so no locally attached keyboard is required. SSH
-detection remains effective through `sudo` because it also checks the process
-ancestry. The installer does not reboot automatically. The installer can safely
-be rerun: it preserves the deployed `poc_config.json` and
-`raspi/network-config.conf` and updates the same managed profiles and
-configuration blocks. Reboot when installation completes.
+
+Both roles install the same runtime and common display configuration. Production
+sets permanent Ethernet roles, established PoE cooling thresholds, desktop
+autologin, POC autostart and the normal desktop launcher. It removes the managed
+Test Poc shortcut and its exact managed passwordless rule for this user if
+present. Test mode preserves saved networking, Wi-Fi, PoE settings and login
+policy, removes the managed POC autostart/normal launcher and installs **Test
+Poc**. It does not reverse permanent production networking or an earlier Wi-Fi-off
+service. Visualizer shortcuts/autostart are preserved in both modes; disable
+any competing Visualizer autostart manually before production commissioning.
+
+The default package policy checks installed dependencies and runs apt only when
+required packages are missing. On an already qualified OS, add the exact
+`--no-package-change` option to guarantee no apt operations:
+
+```bash
+sudo ./raspi/setup-console.sh --mode test --no-package-change
+```
+
+Missing dependencies abort setup with this option. `--full-upgrade` explicitly
+requests an OS upgrade and is mutually exclusive with `--no-package-change`.
+If invoking from a root shell, specify the existing desktop user with `--user poc`.
+
+Repository version validation is strict by default. Only on a test console,
+`--allow-version-mismatch` makes repository-wide version discrepancies advisory
+and permits absent unrelated tests. Required installer/runtime files, Python
+imports, common-display regressions and any present physical-control tests
+remain mandatory. This does not authorize operation of incompatible motion code.
+
+Production setup configures both Ethernet roles using the configured interface
+names; no Ethernet MAC address is stored or matched. If Wi-Fi is enabled, the
+technician is prompted to disable it. Local setup activates the profiles
+immediately; setup over SSH defers activation and any requested Wi-Fi shutdown
+until reboot. SSH detection checks process ancestry as well as the environment.
+The installer never reboots automatically. Rerunning setup preserves the
+machine-local POC configuration, local telemetry INIs and network-config.conf.
+Reboot when installation completes.
 `/home/poc/Runtime` is the authoritative live tree from the initial upload
 onward. Although the installer retains compatibility with being run from a
 different complete source tree, a separate staging directory is not required.
 Apply subsequent delta ZIPs beneath Runtime. If a system-facing update
 explicitly requires the installer, run
-`/home/poc/Runtime/raspi/setup-console.sh` from the Runtime root.
+`/home/poc/Runtime/raspi/setup-console.sh` from the Runtime root with the
+intended `--mode`.
 ### Applying a delta update
 
 When upgrading an existing pre-v249 installation for the first time, preserve
@@ -119,6 +140,13 @@ recursive field names and JSON field types; values may differ. A mismatch
 blocks startup and lists missing, extra or type-mismatched fields. There is no
 automatic merge.
 
+**v254 motion candidate:** Chair V3 and Ground-Loading require rider-right
+Festo valve 0; Chair V2 and Falcon are deferred. Do not automatically change
+local valve mapping to satisfy validation. Verify the physical wiring and
+complete the separate commissioning checks before enabling motion. Twin v2
+compatibility must be separately verified with the Visualizer. v255 changes
+installation only, not v254 application behaviour.
+
 Delta ZIP paths are relative to `/home/poc/Runtime`. The normal Windows/WinSCP
 procedure is:
 
@@ -134,7 +162,8 @@ find raspi/assets -type d -exec chmod 755 {} \; 2>/dev/null || true
 find raspi/assets -type f -exec chmod 644 {} \; 2>/dev/null || true
 python3 version_check.py
 ```
-`VERSION CHECK OK` must be reported before testing. Do not rerun the installer
+`VERSION CHECK OK` is required for normal installation and production use.
+An explicit test-mode version override is for display/installer testing only. Do not rerun the installer
 for a normal delta update. Exit and restart POC after Python-only changes.
 Reboot only when the release changes display, networking, OS/session settings,
 or another system-facing component that explicitly requires it.
@@ -144,9 +173,11 @@ be rerun. In that case:
 
 ```bash
 cd /home/poc/Runtime
-sudo ./raspi/setup-console.sh --display touch2-7
+sudo ./raspi/setup-console.sh --mode production --no-package-change
 ```
-After an older installation has been switched from `/opt/poc`, confirm the
+Use `--mode test` instead on the Visualizer clone. For display-only maintenance
+use `sudo ./raspi/configure-display.sh` (see section 4).
+After an older production installation has been switched from `/opt/poc`, confirm the
 desktop autostart entry with:
 
 ```bash
@@ -162,7 +193,7 @@ cd /home/poc/Runtime
 python3 poc.py
 ```
 
-The installer creates the maintenance desktop launcher automatically, normally
+Production setup creates the maintenance desktop launcher automatically, normally
 at `/home/poc/Desktop/POC.desktop`. Its important entries are:
 ```ini
 Exec=/home/poc/Runtime/raspi/start_console.sh
@@ -191,13 +222,13 @@ The private network normally contains:
 - POC Raspberry Pi: `192.168.0.3`
 - SHS simulator PC: `192.168.0.4`
 - Festo controller: `192.168.0.10`
-The SHS address is configurable in `poc_config.json`. The platform interface,
+The SHS address is configurable in `poc_config_local.json`. The platform interface,
 static address and development interface are configured in
 `raspi/network-config.conf`. `PLATFORM_INTERFACE=eth0` is authoritative; POC no
 longer identifies the platform Ethernet adapter by MAC address. A legacy
 `PLATFORM_MAC=` line left by an older installation is ignored.
 Before installation, connect the USB Ethernet adapter if it is available.
-Fresh setup runs network configuration automatically. From a local session it
+Production setup runs network configuration automatically; test mode does not. From a local session it
 activates the profiles immediately. From an SSH session it writes the profiles
 without interrupting the live connection and they activate on the next boot.
 The standalone maintenance command remains:
@@ -259,8 +290,8 @@ nmcli connection show
 ### Temporary Test Poc launcher
 
 A development/visualizer Pi can use the normal platform IP temporarily without
-changing its saved NetworkManager configuration. This launcher is deliberately
-**not** installed by normal POC setup. Install it only on a test Pi:
+changing its saved NetworkManager configuration. This launcher is installed by `setup-console.sh --mode test` and is not
+installed in production mode. To install or refresh it independently on a test Pi:
 
 ```bash
 cd /home/poc/Runtime
@@ -297,8 +328,8 @@ Temporary** using `nmcli connection add save no`. The saved visualizer profile
 is not edited. POC starts through the normal `start_console.sh` with no display
 override: the same automatic display/layout selection as normal POC startup is
 used. An 800 x 480 display therefore selects the compact interface, while Touch
-Display 2 (1280 x 720), the 1280 x 800 Waveshare display and other supported
-resolutions use their normal POC layouts.
+Display 2 (1280 x 720) and supported HDMI resolutions use their normal POC
+layouts.
 
 When POC exits normally, the temporary profile is deleted and the previously
 active `eth0` profile is reactivated. If the test is interrupted, rebooting the
@@ -316,52 +347,73 @@ running console and the test both use the live runtime:
 ```bash
 pid="$(pgrep -f 'python3 .*poc.py' | head -n 1)"
 readlink -f "/proc/$pid/cwd"
-grep -A6 '"sim_host_service"' /home/poc/Runtime/poc_config.json
+grep -A6 '"sim_host_service"' /home/poc/Runtime/poc_config_local.json
 ```
 
 The working directory must be `/home/poc/Runtime` and the normal SHS address is
 `192.168.0.4` on UDP port `10040`.
-## 4. Touch Display 2 maintenance
-The Touch Display 2 is portrait-native (`720 x 1280`). POC uses it in landscape
-at `1280 x 720`. The installer writes `/home/poc/.config/kanshi/config` with a
-`DSI-1` transform of `90`; labwc applies this to both the desktop and touch
-coordinates. Use `wlr-randr` to confirm the connector and current transform.
-Do not add `video=DSI-1:720x1280@60,rotate=...` to the kernel command line for
-this desktop installation. The first existing `kanshi` configuration is backed
-up as `config.before-poc`, and the appliance then uses one authoritative POC
-profile so manually commissioned and installer-created profiles cannot clash.
-The 7-inch panel must be installed with `--display touch2-7`. This writes:
+## 4. Common Touch Display maintenance
 
-```ini
-dtoverlay=vc4-kms-dsi-ili9881-7inch
-```
+The original Touch Display is native 800 x 480 and uses normal orientation.
+Touch Display 2 is portrait-native (720 x 1280) and uses transform 90 to present
+1280 x 720 landscape. Both use scale 1 and firmware automatic detection.
+The session helper applies rotation at graphical login; `start_console.sh`
+verifies it again before POC starts. Do not add a kernel `video=...rotate=...`
+argument. The installer backs up and clears the existing Kanshi configuration
+(including custom HDMI layouts) to avoid competing transforms, and replaces the
+old standalone test-display autostart. Backups are under
+`~/.config/poc/installer-backups/`; boot config is backed up as
+`config.txt.before-poc-common` if changed. Other application launchers are not
+changed.
 
-and removes `display_auto_detect` entries. If a previously undetected display
-remains black after applying this setting, shut down cleanly, remove PoE power
-for at least 20 seconds, then start again before testing warm reboots.
-The wallpaper is a normal 1280 x 720 landscape PNG. The Plymouth Touch 2 image
-is a 720 x 1280 PNG made by rotating the complete landscape artwork 90 degrees
-counter-clockwise. A `touch2-7` setup installs both automatically. To reinstall
-only the display assets, run:
+To configure the display independently of packages, networking or POC autostart:
 
 ```bash
 cd /home/poc/Runtime
-chmod u+x raspi/install-display-assets.sh
-sudo ./raspi/install-display-assets.sh --user poc
+sudo ./raspi/configure-display.sh
 sudo reboot
 ```
-Plymouth sees the native 720 x 1280 canvas even though the mounted panel is
-landscape. The POC theme draws the pre-rotated image at native size without
-scaling and sets `DeviceScale=1` in `/etc/plymouth/plymouthd.conf`. This is the
-confirmed configuration; changing the image dimensions, enabling adaptive
-theme scaling or adding kernel rotation can reintroduce cropping or rotation.
+
+The wallpaper is a normal 1280 x 720 landscape PNG fitted at login. The
+Touch 2 Plymouth PNG is 720 x 1280, made by rotating the complete landscape
+artwork 90 degrees counter-clockwise. The `poc-common` theme draws the custom
+image at native size on a 720 x 1280 canvas and uses the original Pi script
+on other canvases. `DeviceScale=1` prevents cropping; the
+`/etc/initramfs-tools/conf.d/99-poc-portable` override sets `MODULES=most`.
+This allows the same image to carry the early display drivers for both panels.
+The original stock and previous custom themes are left intact.
+
+After an OS update the selected theme may revert to `pix`. Run the report as
+`poc` in the graphical session:
+
+```bash
+python3 ~/Runtime/raspi/display_config.py --report
+```
+
+If Plymouth reports a mismatch or the boot splash is wrong, repair it:
+
+```bash
+cd /home/poc/Runtime
+sudo ./raspi/install-display-assets.sh --repair
+sudo reboot
+```
+
+The repair refreshes the custom theme from the current stock Pi theme and
+repository artwork, restores the configuration, and rebuilds existing initramfs
+images. It does not change packages or networking. To restore the previous
+splash settings, use `sudo ./raspi/install-display-assets.sh --restore` and
+reboot. This does not restore desktop rotation. Do not interrupt an initramfs
+rebuild. See `raspi/README.md` for more diagnostics.
+
 To disable the on-screen keyboard, run `sudo raspi-config`, then select
 **Display Options > Onscreen Keyboard > Always Off** and reboot.
 
-If Touch Display 2 input produces repeated `Goodix-TS` I/O errors in `dmesg`,
-the kernel has detected the controller but cannot communicate reliably. Treat
-that as a display cable, connector, power or kernel/driver investigation; it is
-not fixed by changing POC UI code.
+If Touch Display input produces repeated Goodix-TS or edt_ft5x06 I/O errors in
+`dmesg`, the kernel may have detected the controller but cannot communicate
+reliably. Treat that as a display cable, connector, power or kernel/driver
+investigation; it is not fixed by changing POC UI code. Test both panels and
+network restoration on the Visualizer clone before testing production mode.
+
 ## 5. Platform operation
 
 General POC and motion-platform operating instructions will be added after

@@ -1,5 +1,5 @@
 #!/bin/bash
-# start_console.sh  ver 5
+# start_console.sh  ver 6
 set -u
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +13,18 @@ cd "$APP_DIR" || exit 1
 
 if [[ -f "$LOG_FILE" ]] && (( $(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0) > MAX_LOG_BYTES )); then
     mv -f "$LOG_FILE" "$LOG_FILE.1"
+fi
+# Run before Qt selects compact/standard geometry. A common-display session may
+# be applying the same transform; the Python helper serializes those operations.
+if ! python3 "$SCRIPT_DIR/display_config.py" --apply >>"$LOG_FILE" 2>&1; then
+    printf '%s POC not started: display configuration failed\n' \
+        "$(date --iso-8601=seconds)" >>"$LOG_FILE"
+    echo "POC display configuration failed; see $LOG_FILE" >&2
+    if command -v zenity >/dev/null 2>&1; then
+        GSK_RENDERER=cairo GTK_A11Y=none zenity --error --title='Platform Operators Console' \
+            --text="Display configuration failed. See $LOG_FILE" || true
+    fi
+    exit 1
 fi
 if ! python3 "$SCRIPT_DIR/network_check.py" --gui >>"$LOG_FILE" 2>&1; then
     printf '%s POC not started: platform network needs configuring\n' \

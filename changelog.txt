@@ -1,4 +1,13 @@
-# changelog.txt ver 97
+# changelog.txt ver 98
+
+
+Global release v255 - POC runtime v254 / MDX Ride Analyzer runtime v254 - Common Raspberry Pi installer - 2026-12-04
+- Adopt the TEST 01 common display configuration for the original official Touch Display and 7-inch Touch Display 2; firmware auto-detection, native-mode-based Wayland rotation and existing automatic compact/standard POC layout. Retire panel-specific installer modes; generic HDMI remains supported. Back up inherited boot and Kanshi settings.
+- Use an adaptive poc-common Plymouth theme (native pre-rotated Touch 2 artwork, stock Pi fallback), DeviceScale=1 and the portable MODULES=most initramfs override. Add report warnings and explicit splash repair after OS updates reset theme selection. Preserve prior settings for restore.
+- Require explicit production/test installation role. Production uses the existing permanent network utility and POC autostart; test preserves saved network profiles, Wi-Fi and Visualizer launchers and uses the existing temporary Test Poc launcher. Add independent display-only configuration.
+- Default to installing only missing packages. Add --no-package-change to verify dependencies without apt operations, mutually exclusive with --full-upgrade. Allow repository version discrepancies and absent unrelated tests only with explicit test-mode --allow-version-mismatch; retain fatal required dependency, import and applicable regression failures.
+- Preserve local POC configuration, local telemetry INIs and network-config.conf. Do not change v254 valve-side or motion validation, dynamic eligibility, or Twin protocol. Update deployment documentation and add installer regressions. Integrated Pi hardware and extended warm-reboot qualification remain required.
+- Installer/setup-only update. Global release advances to v255; both derived application runtime versions remain v254. The SHS composite manifest/server label advances to 254 : 19; server.py is unchanged.
 
 
 Global release v254 - POC runtime v254 / MDX Ride Analyzer runtime v254 - Canonical rider coordinates (candidate) - 2026-11-27
