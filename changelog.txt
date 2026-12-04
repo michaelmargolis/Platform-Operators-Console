@@ -1,10 +1,12 @@
-# changelog.txt ver 96
+# changelog.txt ver 97
 
 
 Global release v254 - POC runtime v254 / MDX Ride Analyzer runtime v254 - Canonical rider coordinates (candidate) - 2026-11-27
 - Use X forward, Y left and Z up in the simulator adapters, POC, Pose Sender and Ride Analyzer. Preserve the current fixed/moving pairs, rotation centre, load mapping and ride-neutral geometry. Chair V3 uses direct rider roll and yaw.
-- Enable the verified left-side Chair V3 and right-side Ground-Loading valve schedules. Reject unapproved wiring before output initialization. Defer Chair V2, Falcon and the future right-side Chair V3 arrangement.
+- Require front-right Festo valve 0 on Chair V3 and Ground-Loading. Map valves 0 through 5 to cfg pairs [5, 4, 3, 2, 1, 0] on Chair V3 and [0, 1, 2, 3, 4, 5] on Ground-Loading. Reject unapproved wiring before output initialization. Defer Chair V2 and Falcon.
+- Render positive yaw counterclockwise in the simulator top view.
 - Emit Twin v2 with rider-frame poses and geometry/channel identity. Tag new derived capture and study values. Convert known legacy NL2 heave at the capture reader and require canonical geometry qualification for dynamic import and dispatch.
+- Qualify ten dynamic profiles offline with unchanged gains (six Ground-Loading and four Chair V3). Package import and dynamic commissioning require separate approval. Keep the eight unqualified Chair V3 profiles disabled pending requalification.
 - Preserve the v253 stroke and workspace policies for this convention change. Chair V3 below-minimum requests require their separate baseline safety change.
 
 
