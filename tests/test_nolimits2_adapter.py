@@ -1,4 +1,4 @@
-#test_nolimits2_adapter.py  ver 37
+#test_nolimits2_adapter.py  ver 38
 from __future__ import annotations
 
 import logging
@@ -89,6 +89,9 @@ class FakeNL2Client:
 
     def set_manual_mode(self, enabled=True, coaster=0, station=0):
         self.commands.append(("manual", bool(enabled), int(coaster), int(station)))
+
+    def set_attraction_mode(self):
+        self.commands.append(("attraction_mode", True))
 
     def load_park(self, park_path, start_paused=True):
         request_id = self._next_request_id
@@ -877,6 +880,62 @@ def test_protocol_command_ids_payloads_and_telemetry_decode():
     assert protocol.station_status == TRAIN_IN_STATION
     assert protocol.station_status_station == (0, 0)
     assert protocol.station_status_received_at >= before
+
+
+def test_attraction_mode_precedes_startup_park_load_and_is_not_repeated():
+    client = FakeNL2Client()
+    sim = Sim(client=client)
+    sim.connect()
+    # A connected TCP socket alone is not sufficient.
+    client.last_response_at = 0.0
+    sim.service()
+    assert ("attraction_mode", True) not in client.commands
+    assert not any(cmd[0] == "load_park" for cmd in client.commands)
+
+    client.last_response_at = time.monotonic()
+    sim.service()
+    assert client.commands.index(("attraction_mode", True)) < next(
+        i for i, cmd in enumerate(client.commands) if cmd[0] == "load_park"
+    )
+    sim.service()
+    assert client.commands.count(("attraction_mode", True)) == 1
+
+    # A subsequent TCP connection must enable attraction mode again.
+    sim.disconnect()
+    client.commands.clear()
+    sim.connect()
+    sim.service()
+    assert client.commands.count(("attraction_mode", True)) == 1
+    assert client.commands.index(("attraction_mode", True)) < next(
+        i for i, cmd in enumerate(client.commands) if cmd[0] == "load_park"
+    )
+
+
+def test_attraction_mode_send_failure_does_not_start_park_load():
+    class FailedSend(FakeNL2Client):
+        def set_attraction_mode(self):
+            self.is_connected = False
+            raise ConnectionError("socket closed")
+
+    client = FailedSend()
+    sim = Sim(client=client)
+    sim.connect()
+    sim.service()
+    assert sim.state is ExperienceState.DISCONNECTED
+    assert sim._connected_sync_started is False
+    assert not any(cmd[0] == "load_park" for cmd in client.commands)
+
+
+def test_attraction_mode_protocol_packet():
+    protocol = NL2Protocol("127.0.0.1")
+    protocol.is_connected = True
+    protocol._sock = CaptureSocket()
+    protocol.set_attraction_mode()
+    packet, = protocol._sock.packets
+    assert packet[:1] == b"N" and packet[-1:] == b"L"
+    assert struct.unpack(">H", packet[1:3])[0] == 30
+    assert struct.unpack(">H", packet[7:9])[0] == 1
+    assert packet[9:-1] == b"\x01"
 
 
 def test_api_response_begins_initial_sync_after_tcp_connect():

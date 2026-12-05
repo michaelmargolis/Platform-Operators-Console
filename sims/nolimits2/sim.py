@@ -1,4 +1,4 @@
-#sim.py  ver 55
+#sim.py  ver 56
 from __future__ import annotations
 
 import logging
@@ -297,6 +297,17 @@ class Sim(SimInterface):
             return
 
         if not self._connected_sync_started:
+            # NL2 recommends enabling attraction mode before loading the park.
+            # This suppresses attraction-disrupting messages and random waits;
+            # it does not replace the existing manual-station interlocks.
+            try:
+                self.client.set_attraction_mode()
+            except ConnectionError:
+                self._data_connected = False
+                self._telemetry_valid = False
+                self.state = ExperienceState.DISCONNECTED
+                return
+            log.info("NL2 attraction mode requested (SET_ATTRACTION_MODE)")
             self._begin_connected_sync()
 
         # LOAD_PARK completion is an API response and must not depend on motion

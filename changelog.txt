@@ -1,4 +1,10 @@
-# changelog.txt ver 99
+# changelog.txt ver 100
+
+
+Global release v257 - POC runtime v257 / MDX Ride Analyzer runtime v257 - NoLimits attraction mode on startup - 2026-12-05
+- Call the existing NoLimits SET_ATTRACTION_MODE API (message 30, payload 1) after the API health probe succeeds and before the first LOAD_PARK. Request once per connected startup, including reconnects; log the request. No extra wait or synchronous acknowledgement gate. A transport failure sending attraction mode leaves the adapter disconnected and returns to its existing reconnect path.
+- Leave park-load busy retries, station manual-mode checks, activation, dispatch and motion processing unchanged. Attraction mode is a simulator setting, not a substitute for station control. The startup call does not independently verify acceptance by a live NoLimits server.
+- Extend the adapter test double and regressions for ordering, repeated service calls, reconnect, transport failure and message-30 payload. Advance both runtime versions because the NoLimits adapter is shared with the Ride Analyzer. SHS code is unchanged (dashboard composite 256 : 20).
 
 
 Global release v256 - POC runtime v256 / MDX Ride Analyzer runtime v254 - SpaceCoaster preparation and SHS pending launches - 2026-12-05

@@ -1,6 +1,6 @@
-#file_versions.txt  ver 255
-# Global release: v256
-# Runtime versions are derived from runtime_dependencies.txt (POC v256; Analyzer v254)
+#file_versions.txt  ver 256
+# Global release: v257
+# Runtime versions are derived from runtime_dependencies.txt (POC v257; Analyzer v257)
 # Relative path | expected version
 .gitattributes|1
 config/platforms.py|9
@@ -45,7 +45,7 @@ sim_host_service/windows/install_shs_startup.ps1|5
 sim_host_service/windows/start_shs.cmd|3
 sims/nolimits2/config.py|19
 sims/nolimits2/nl2_protocol.py|23
-sims/nolimits2/sim.py|55
+sims/nolimits2/sim.py|56
 sims/spacecoaster/config.py|14
 sims/spacecoaster/control.py|4
 sims/spacecoaster/sim.py|21
@@ -69,7 +69,7 @@ tests/test_xplane_adapter.py|8
 tests/test_fan_control.py|4
 tests/test_fan_serial.py|1
 tests/smoke_sim_interface.py|1
-tests/test_nolimits2_adapter.py|37
+tests/test_nolimits2_adapter.py|38
 tests/test_nl2_estop_recovery_v232.py|2
 tests/test_nl2_service_timestamp_v213.py|1
 tests/test_platform_controller.py|13
@@ -92,7 +92,7 @@ requirements.txt|3
 poc.py|6
 poc_config.json|10
 app_versions.py|1
-runtime_dependencies.txt|13
+runtime_dependencies.txt|14
 version_check.py|7
 raspi/setup-console.sh|16
 raspi/start_console.sh|6
@@ -126,9 +126,9 @@ tools/spacecoaster_restart_test.py|1
 tools/poc_sim_swap_test.py|1
 kinematics/kinematics_V3.py|5
 create_poc_handover_zip.py|22
-changelog.txt|99
+changelog.txt|100
 README.md|26
-file_versions.txt|255
+file_versions.txt|256
 tests/test_parking_workflow.py|1
 tests/test_parking_poc.py|4
 tests/test_twin_extension_v150.py|2
@@ -321,7 +321,7 @@ tools/sim_player/dynamic_export_inventory.py|3
 tests/test_dynamic_candidate_import_v202.py|2
 tests/test_dynamic_import_refresh_v214.py|2
 tests/test_poc_ride_selector_v237.py|3
-tests/test_app_versions_v239.py|16
+tests/test_app_versions_v239.py|17
 tests/test_shs_local_sim_cycle_v241.py|4
 tests/test_poc_sim_swap_test_v243.py|1
 tests/test_dynamic_clearance_v202.py|3
