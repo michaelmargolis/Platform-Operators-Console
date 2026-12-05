@@ -1,4 +1,4 @@
-#test_sim_host_service.py  ver 22
+#test_sim_host_service.py  ver 23
 from __future__ import annotations
 
 import socket
@@ -200,7 +200,7 @@ def test_shs_display_versions_match_versioned_sources():
         if line.startswith("file_versions.txt|")
     )
     assert project_manifest_version() == expected
-    assert SERVER_FILE_VERSION == 19
+    assert SERVER_FILE_VERSION == 20
     assert shs_server_version(
         manifest_path, load_manifest(manifest_path)
     ) == f"{expected} : {SERVER_FILE_VERSION}"
@@ -324,10 +324,16 @@ def test_manager_resolves_start_batch_under_shs_sims_dir(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(manager, "is_running", lambda _key: False)
     calls = []
-    monkeypatch.setattr(
-        "sim_host_service.server.subprocess.Popen",
-        lambda args: calls.append(args),
-    )
+
+    class Batch:
+        def poll(self):
+            return None
+
+    def launch(args):
+        calls.append(args)
+        return Batch()
+
+    monkeypatch.setattr("sim_host_service.server.subprocess.Popen", launch)
     ok, detail = manager.ensure_sim("spacecoaster")
     assert ok is True
     assert detail == "start initiated: spacecoaster.bat"
@@ -617,17 +623,19 @@ def test_spacecoaster_control_udp_reset_clears_stale_unity_endpoint():
     assert server._spacecoaster_unity_addr is None
 
 
-def test_spacecoaster_launcher_restarts_oculus_before_unity_start():
+def test_spacecoaster_launcher_delegates_to_formal_python_launcher():
     from pathlib import Path
+    from sim_host_service.sims import start_spacecoaster
 
     batch = (
         Path(__file__).resolve().parents[1]
         / "sim_host_service" / "sims" / "spacecoaster.bat"
     ).read_text(encoding="utf-8")
-    assert "Restart-Service -Name 'OVRService' -Force" in batch
-    assert "WaitForStatus('Running'" in batch
-    assert "timeout /t 2 /nobreak" in batch
-    assert batch.index("Restart-Service") < batch.index('start "" "C:\\Spacecoaster\\CoasterMSU.exe"')
+    assert 'py -3 "%~dp0start_spacecoaster.py"' in batch
+    assert "exit /b %ERRORLEVEL%" in batch
+    assert "Restart-Service -Name 'OVRService' -Force" in start_spacecoaster.RESTART_COMMAND
+    assert "WaitForStatus('Running'" in start_spacecoaster.RESTART_COMMAND
+    assert start_spacecoaster.SETTLE_SECONDS == 10.0
 
 
 def test_shs_startup_installer_uses_elevated_interactive_logon_task():

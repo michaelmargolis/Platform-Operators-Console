@@ -1,4 +1,4 @@
-<!-- README.md ver 10 -->
+<!-- README.md ver 11 -->
 # POC Sim Host Service — Windows setup
 
 The Windows simulator PC runs SHS in the logged-in simulator-operator session. SHS must not run as a Windows service because it starts and controls interactive simulator applications.
@@ -77,9 +77,11 @@ Copy the complete `PlatformOperatorsConsole` directory to a permanent local path
 Confirm these simulator launchers contain the correct local paths:
 
 - `sim_host_service\sims\nolimits2.bat`
-- `sim_host_service\sims\spacecoaster.bat`
+- `sim_host_service\sims\spacecoaster.bat` (invokes the Python launcher)
+- `sim_host_service\sims\start_spacecoaster.py` (`EXE`, normally
+  `C:\Spacecoaster\CoasterMSU.exe`)
 
-Test SHS before changing Windows startup. Because SpaceCoaster v243 restarts
+Test SHS before changing Windows startup. Because SpaceCoaster restarts
 Oculus `OVRService` before launch, open **Command Prompt as Administrator** for
 a manual SpaceCoaster test:
 
@@ -104,6 +106,82 @@ The log is `%LOCALAPPDATA%\POC\logs\shs.log`. On startup, a log larger than
 retained. With POC running, confirm that SHS receives the connection and starts
 the configured simulator. Stop the manual test with `Ctrl+C` before installing
 autostart.
+
+## SpaceCoaster preparation and pending launches
+
+The SpaceCoaster batch calls `start_spacecoaster.py` using `py -3`. The
+launcher opens the preparation screen, restarts `OVRService`, waits for the
+service to report Running, then waits **10 additional seconds**. It closes
+its window before launching Unity in the executable's directory. The same
+sequence is used after Windows startup and subsequent simulator switches.
+No Oculus event polling, extra packages or Unity application changes are
+required. A failed restart prevents Unity from launching. Startup errors are
+shown on the Windows monitor; dismiss the error dialog to allow SHS to see
+its nonzero batch exit. For a screen-only preview:
+
+```bat
+py -3 sim_host_service\sims\start_spacecoaster.py --preview
+```
+
+Per-launch `spacecoaster_prepare_*.log`, `spacecoaster_oculus_*.log` and
+`spacecoaster_unity_*.log` are written to `%LOCALAPPDATA%\POC\logs`.
+Archive or remove old diagnostic logs as needed; they are not automatically
+rotated by SHS. The screen closes before Unity startup; simulator READY
+still depends on actual simulator telemetry, not the preparation screen or
+Windows window detection.
+
+SHS acknowledges duplicate requests for the pending simulator without
+starting another batch, and rejects requests for a different simulator
+while the batch or simulator-window detection is pending. It never queues
+an automatic switch. Heartbeats, telemetry relay and fan servicing continue.
+The Process/window field shows preparation, waiting for a simulator window,
+or a launch error. A nonzero batch exit releases the guard for a new request.
+If a successful batch exits but no simulator window appears within 60 seconds,
+SHS reports a blocked launch and retains the guard until the window appears;
+if the launcher itself remains active after 90 seconds, it also reports a
+blocked launch. This avoids launching a second simulator over a potentially
+live windowless process. Do not restart SHS while a launcher is pending.
+If recovery requires restarting SHS, first confirm the preparation process
+and any simulator processes have fully exited. A pending guard is in memory
+only; it is not a persistent process supervisor. If POC has already changed
+its local selection after a rejected request, wait for the original launch to
+finish and explicitly reselect the intended simulator (switch back first if
+needed). Check the SHS dashboard and POC Debug tab for the rejection.
+
+## Optional SpaceCoaster restart/reboot qualification
+
+The standalone `tools/spacecoaster_restart_test.py` uses the same formal
+preparation function and never starts NoLimits or dispatches a ride. It
+requires an Administrator command prompt on the Windows simulator PC.
+Disable platform motion, close POC/SHS and both simulators, save other work,
+and temporarily disable the normal SHS logon task:
+
+```bat
+schtasks /Change /TN "POC Sim Host Service" /Disable
+py -3 tools\spacecoaster_restart_test.py --per-boot 2 --reboots 1
+```
+
+Enter `START` to explicitly authorize the test and its reboots. With no
+options, the test runs four launches per boot and up to ten reboots (44
+launches, including the initial boot and the group after the tenth reboot).
+It uses a temporary elevated interactive logon task and resumes only on a
+new boot; sign in as the same user if Windows does not autologon. Hold Escape
+or run `py -3 tools\spacecoaster_restart_test.py --stop` under the same
+Windows account to persist a stop request. It stops on the first failure;
+it does not force-close a failed simulator. Check the test logs under
+`%LOCALAPPDATA%\POC\logs\spacecoaster_restart_test`. The normal SHS task is
+not automatically reenabled; restore it explicitly once the test is finished
+and all test processes are closed:
+
+```bat
+schtasks /Change /TN "POC Sim Host Service" /Enable
+```
+
+The older `tools/shs_local_sim_cycle.py` also supports the new Python
+launcher path and uses the same default 10-second Oculus settling delay.
+Both test utilities require SHS to remain stopped while testing. UDP READY
+and window detection do not independently prove that the headset is showing
+SpaceCoaster; visually verify headset presentation during commissioning.
 
 ## Configure Windows Firewall
 

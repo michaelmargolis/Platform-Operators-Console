@@ -1,4 +1,4 @@
-#test_shs_local_sim_cycle_v241.py ver 3
+#test_shs_local_sim_cycle_v241.py ver 4
 from pathlib import Path
 import importlib.util
 from types import SimpleNamespace
@@ -94,3 +94,16 @@ def test_nolimits_launcher_opens_paused_after_vr():
         encoding="utf-8"
     )
     assert "--telemetry --vr --openpaused --openpark" in batch
+
+
+def test_spacecoaster_exe_resolves_formal_wrapper_and_legacy_batch(tmp_path):
+    from sim_host_service.sims.start_spacecoaster import EXE
+    module = _load_script()
+    batch = tmp_path / "spacecoaster.bat"
+    manager = SimpleNamespace(sims={"spacecoaster": SimpleNamespace(start_batch=batch.name)},
+                              sims_dir=tmp_path)
+    batch.write_text('py -3 "%~dp0start_spacecoaster.py"\n', encoding="utf-8")
+    assert module._spacecoaster_exe(manager) == EXE
+    batch.write_text('start "" "C:\\Other\\CoasterMSU.exe"\n', encoding="utf-8")
+    assert module._spacecoaster_exe(manager) == Path(r"C:\Other\CoasterMSU.exe")
+    assert module.DEFAULT_OCULUS_SETTLE_S == 10.0

@@ -1,4 +1,12 @@
-# changelog.txt ver 98
+# changelog.txt ver 99
+
+
+Global release v256 - POC runtime v256 / MDX Ride Analyzer runtime v254 - SpaceCoaster preparation and SHS pending launches - 2026-12-05
+- Replace the SpaceCoaster batch restart sequence with a versioned Tkinter preparation launcher. Keep the tested OVRService restart, ten-second settling delay AFTER Running, screen closure before Unity, executable working directory, and per-launch preparation/service/Unity logs. Remove experimental HMD event polling; do not add a special post-boot delay or headset connection reminder. A failed restart prevents launch.
+- The preparation TEST 01 and restart/reboot harness logs recorded 44 successful READY cycles across 10 planned reboots; this validates the tested startup sequence, not independent headset presentation or the new SHS guard on hardware.
+- Retain the pending batch process in SHS and poll without blocking its service loop. Duplicate requests for the same pending simulator are acknowledged; other selections are rejected, not queued. Wait for batch success and the simulator window before releasing the guard. Report failed batch exit, or retain a blocked guard for an overlong launcher/window wait to prevent competing launches. Preserve SpaceCoaster relay state on duplicate/rejected requests. Show preparation/wait/error in SHS dashboard.
+- Retain the versioned restart/reboot harness (four launches per boot, ten reboots by default, persistent stop), update its call to the formal launcher, and keep the older local cycle harness compatible with the Python wrapper and ten-second delay. Update the Windows technician README and targeted regressions.
+- POC runtime advances to v256 due to tracked SHS runtime changes; Analyzer remains v254. SHS composite version becomes 255 : 20. No changes to motion logic, simulator adapters, NoLimits attraction mode, Raspberry Pi installer, firewall/network settings or local machine configuration. Integrated Windows SHS/POC switching and headset presentation still require qualification.
 
 
 Global release v255 - POC runtime v254 / MDX Ride Analyzer runtime v254 - Common Raspberry Pi installer - 2026-12-04

@@ -1,4 +1,4 @@
-#test_app_versions_v239.py ver 15
+#test_app_versions_v239.py ver 16
 from pathlib import Path
 
 import pytest
@@ -74,8 +74,8 @@ def test_runtime_version_cannot_exceed_global_release(tmp_path):
 
 
 def test_current_manifest_versions_and_membership_are_consistent():
-    assert app_versions.read_global_release(ROOT) == 255
-    assert app_versions.get_app_versions(ROOT) == {"analyzer": 254, "poc": 254}
+    assert app_versions.read_global_release(ROOT) == 256
+    assert app_versions.get_app_versions(ROOT) == {"analyzer": 254, "poc": 256}
 
     tracked = set()
     for raw in (ROOT / "file_versions.txt").read_text(encoding="utf-8").splitlines():
@@ -117,8 +117,9 @@ def test_current_manifest_versions_and_membership_are_consistent():
     assert dependency_releases["controls/physical_controls.py"] == 248
     assert dependency_releases["sims/nolimits2/sim.py"] == 254
     assert dependency_releases["kinematics/cfg_SuspendedChairV3.py"] == 254
-    assert dependency_releases["sim_host_service/server.py"] == 243
-    assert dependency_releases["sim_host_service/sims/spacecoaster.bat"] == 243
+    assert dependency_releases["sim_host_service/server.py"] == 256
+    assert dependency_releases["sim_host_service/sims/spacecoaster.bat"] == 256
+    assert dependency_releases["sim_host_service/sims/start_spacecoaster.py"] == 256
     assert dependency_releases["sims/spacecoaster/config.py"] == 243
     assert dependency_releases["sims/spacecoaster/sim.py"] == 254
 

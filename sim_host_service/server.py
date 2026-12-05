@@ -1,4 +1,4 @@
-#server.py  ver 19
+#server.py  ver 20
 from __future__ import annotations
 
 import argparse
@@ -51,7 +51,9 @@ SHS_SC_RELAY_DEBUG = False
 SHS_SC_RELAY_DEBUG_DATA = False
 SHS_SC_RELAY_DEBUG_UNKNOWN = True
 SHS_SC_RELAY_FORWARD_UNKNOWN = True
-SERVER_FILE_VERSION = 19
+SERVER_FILE_VERSION = 20
+LAUNCH_WINDOW_TIMEOUT_S = 60.0
+LAUNCH_BATCH_WARNING_S = 90.0
 
 
 def project_manifest_version() -> str:
@@ -98,6 +100,15 @@ class SimConfig:
     close_timeout_s: float = 10.0
 
 
+@dataclass
+class PendingLaunch:
+    sim_key: str
+    process: subprocess.Popen
+    started_at: float
+    exited_at: Optional[float] = None
+    blocked: str = ""
+
+
 class WindowsSimManager:
     """Best-effort simulator process/window management for the Windows host."""
 
@@ -109,6 +120,78 @@ class WindowsSimManager:
         self.sims = sims
         self.sims_dir = Path(sims_dir) if sims_dir is not None else Path(__file__).with_name("sims")
         self._selected_sim = ""
+        self._pending_launch: Optional[PendingLaunch] = None
+        self.launch_error = ""
+
+    @property
+    def pending_sim(self) -> str:
+        pending = self._pending_launch
+        return pending.sim_key if pending else ""
+
+    @property
+    def launch_status(self) -> str:
+        pending = self._pending_launch
+        if pending:
+            if pending.blocked:
+                return pending.blocked
+            if pending.exited_at is not None:
+                return f"Waiting for {pending.sim_key} window"
+            return f"Preparing {pending.sim_key}"
+        return self.launch_error
+
+    def service_pending_launch(self) -> Optional[str]:
+        """Poll without blocking SHS heartbeat/relay/fan processing.
+
+        Keep the guard across the gap between a successful batch exit and the
+        simulator window appearing. A timed-out successful batch might have a
+        live, windowless child, so do not blindly start another simulator.
+        """
+        pending = self._pending_launch
+        if pending is None:
+            return None
+        now = time.monotonic()
+        code = pending.process.poll()
+        if code is None:
+            if now - pending.started_at >= LAUNCH_BATCH_WARNING_S and not pending.blocked:
+                pending.blocked = (f"Launch blocked: {pending.sim_key} launcher still active; "
+                                   "inspect the preparation screen/logs")
+                log.warning(pending.blocked)
+                return pending.blocked
+            return None
+        if code != 0:
+            self._pending_launch = None
+            if self._selected_sim == pending.sim_key:
+                self._selected_sim = ""
+            self.launch_error = f"Launch failed: {pending.sim_key} batch exit {code}"
+            log.error(self.launch_error)
+            return self.launch_error
+        if self.is_running(pending.sim_key):
+            self._pending_launch = None
+            self.launch_error = ""
+            detail = f"Launch complete: {pending.sim_key} window detected"
+            log.info(detail)
+            return detail
+        if pending.exited_at is None:
+            pending.exited_at = now
+            pending.blocked = ""
+        if now - pending.exited_at >= LAUNCH_WINDOW_TIMEOUT_S and not pending.blocked:
+            pending.blocked = (f"Launch blocked: no {pending.sim_key} window after "
+                               f"{LAUNCH_WINDOW_TIMEOUT_S:g}s; inspect processes/logs "
+                               "before restarting SHS")
+            log.error(pending.blocked)
+            return pending.blocked
+        return None
+
+    def _pending_request(self, sim_key: str) -> Optional[tuple[bool, str]]:
+        self.service_pending_launch()
+        pending = self._pending_launch
+        if pending is None:
+            return None
+        if pending.blocked:
+            return False, pending.blocked
+        if pending.sim_key == sim_key:
+            return True, f"launch already pending: {sim_key}"
+        return False, f"launch pending: {pending.sim_key}; retry {sim_key} after launch completes"
 
     def is_running(self, sim_key: str) -> bool:
         cfg = self._config(sim_key)
@@ -124,7 +207,11 @@ class WindowsSimManager:
 
     def ensure_sim(self, sim_key: str) -> tuple[bool, str]:
         cfg = self._config(sim_key)
+        pending_result = self._pending_request(sim_key)
+        if pending_result is not None:
+            return pending_result
         if self.is_running(sim_key):
+            self.launch_error = ""
             self._selected_sim = sim_key
             return True, "already running"
         if not cfg.start_batch:
@@ -133,7 +220,9 @@ class WindowsSimManager:
         if not batch_path.is_file():
             return False, f"start batch not found: {batch_path}"
         try:
-            subprocess.Popen(["cmd.exe", "/c", str(batch_path)])
+            process = subprocess.Popen(["cmd.exe", "/c", str(batch_path)])
+            self._pending_launch = PendingLaunch(sim_key, process, time.monotonic())
+            self.launch_error = ""
             self._selected_sim = sim_key
             return True, f"start initiated: {cfg.start_batch}"
         except OSError as exc:
@@ -172,6 +261,7 @@ class WindowsSimManager:
             user32.BringWindowToTop(hwnd)
             foreground_ok = bool(user32.SetForegroundWindow(hwnd)) and foreground_ok
         self._selected_sim = sim_key
+        self.launch_error = ""
         if foreground_ok:
             return True, f"maximized and foregrounded {len(windows)} window(s)"
         # Windows can reject SetForegroundWindow because of its foreground-lock
@@ -214,6 +304,9 @@ class WindowsSimManager:
 
     def select_sim(self, sim_key: str) -> tuple[bool, str]:
         self._config(sim_key)
+        pending_result = self._pending_request(sim_key)
+        if pending_result is not None:
+            return pending_result
         details = []
 
         # A VR runtime may retain ownership while a simulator remains alive.
@@ -429,6 +522,7 @@ class SimHostService:
                     if packet is not None:
                         data, addr = packet
                         self.forward_spacecoaster_datagram(data, addr, relay_sock)
+                self._service_pending_launch()
                 self.fan.service()
                 self._service_fan_timeout()
         except Exception as exc:
@@ -525,6 +619,7 @@ class SimHostService:
             "poc_address": self._poc_address or "",
             "active_sim": active_sim,
             "sim_running": sim_running,
+            "sim_launch_status": getattr(self.manager, "launch_status", ""),
             "last_sim_action": self.last_sim_action,
             "spacecoaster_relay_enabled": self.spacecoaster_relay_enabled,
             "spacecoaster_unity_endpoint": (
@@ -700,7 +795,15 @@ class SimHostService:
             return head.decode("ascii")
         return "unknown"
 
+    def _service_pending_launch(self) -> None:
+        poll = getattr(self.manager, "service_pending_launch", None)
+        if poll is not None:
+            detail = poll()
+            if detail:
+                self.last_sim_action = detail
+
     def handle_datagram(self, data: bytes, addr: tuple[str, int]) -> Optional[bytes]:
+        self._service_pending_launch()
         self.last_datagram_at = self._time()
         self.last_datagram_source = f"{addr[0]}:{addr[1]}"
         try:
@@ -759,16 +862,22 @@ class SimHostService:
             elif message_type == TYPE_STARTUP:
                 sim_key = str(message.get("sim", ""))
                 was_running = self.manager.is_running(sim_key)
-                if sim_key == "spacecoaster" and not was_running:
-                    self._clear_spacecoaster_session("fresh startup")
                 ok, detail = self.manager.ensure_sim(sim_key)
+                already_pending = detail.startswith("launch already pending:")
+                if (ok and sim_key == "spacecoaster" and not was_running
+                        and not already_pending and detail != "already running"):
+                    self._clear_spacecoaster_session("fresh startup")
                 # A restarted POC has a new, empty SpaceCoaster adapter. If the
                 # existing Unity process is already running, replay its last
                 # stable state so POC does not wait forever for an edge-triggered
                 # state event which happened before POC restarted. Do not replay
                 # stale state when SHS has just launched a new Unity process.
-                if ok and sim_key == "spacecoaster" and was_running:
-                    if not self._replay_spacecoaster_state(addr[0]):
+                if ok and sim_key == "spacecoaster" and (was_running or already_pending or detail == "already running"):
+                    # A reconnect during a pending launch can also arrive after
+                    # Unity has emitted its edge-triggered state. Replay only
+                    # the current session's cache; don't request lobby while
+                    # the launcher is still pending.
+                    if not self._replay_spacecoaster_state(addr[0]) and not already_pending:
                         sync_ok, sync_detail = self.send_spacecoaster_control("lobby")
                         if sync_ok:
                             log.info(
@@ -792,9 +901,10 @@ class SimHostService:
             elif message_type == TYPE_SELECT_SIM:
                 sim_key = str(message.get("sim", ""))
                 spacecoaster_was_running = self.manager.is_running("spacecoaster")
-                if sim_key == "spacecoaster" and not spacecoaster_was_running:
-                    self._clear_spacecoaster_session("fresh simulator selection")
                 ok, detail = self.manager.select_sim(sim_key)
+                already_pending = detail.startswith("launch already pending:")
+                if ok and sim_key == "spacecoaster" and not spacecoaster_was_running and not already_pending:
+                    self._clear_spacecoaster_session("fresh simulator selection")
                 if ok and sim_key != "spacecoaster" and spacecoaster_was_running:
                     self._clear_spacecoaster_session("SpaceCoaster closed")
                 response = make_ack(
@@ -1088,7 +1198,9 @@ class ShsWindow:
             listen_summary += f" — {status['listen_error']}"
         self.values["listen"].set(listen_summary)
         self.values["sim"].set(status["active_sim"] or "-")
-        self.values["sim_process"].set("Running" if status["sim_running"] else "Not running")
+        self.values["sim_process"].set(
+            status["sim_launch_status"] or ("Running" if status["sim_running"] else "Not running")
+        )
         self.values["sim_action"].set(status["last_sim_action"] or "-")
         if not status["spacecoaster_relay_enabled"]:
             relay = "Disabled"

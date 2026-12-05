@@ -1,4 +1,4 @@
-#runtime_dependencies.txt ver 12
+#runtime_dependencies.txt ver 13
 # Runtime-version baseline established at global release v239.
 # Format: relative path|apps|last_runtime_release
 # Apps are poc, analyzer, or poc,analyzer.
@@ -53,10 +53,11 @@ sim_host_service/__init__.py|poc|239
 sim_host_service/client.py|poc|239
 sim_host_service/fan_serial.py|poc|239
 sim_host_service/protocol.py|poc|239
-sim_host_service/server.py|poc|243
+sim_host_service/server.py|poc|256
 sim_host_service/sim_host_service.ini|poc|239
 sim_host_service/sims/nolimits2.bat|poc|241
-sim_host_service/sims/spacecoaster.bat|poc|243
+sim_host_service/sims/spacecoaster.bat|poc|256
+sim_host_service/sims/start_spacecoaster.py|poc|256
 sims/nolimits2/__init__.py|poc,analyzer|239
 sims/nolimits2/angular_cues.py|poc,analyzer|239
 sims/nolimits2/config.py|poc,analyzer|254

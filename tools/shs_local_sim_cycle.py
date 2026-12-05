@@ -1,4 +1,4 @@
-#shs_local_sim_cycle.py ver 6
+#shs_local_sim_cycle.py ver 7
 """Local Windows stress test for repeated simulator startup/switching.
 
 Run this on the SHS Windows PC with the normal Sim Host Service stopped. The
@@ -55,7 +55,7 @@ NL2_RECONNECT_S = 0.50
 SPACECOASTER_READY_DELAY_S = 1.0
 SPACECOASTER_READY_RETRY_S = 1.0
 SPACECOASTER_MAX_READY_ATTEMPTS = 10
-DEFAULT_OCULUS_SETTLE_S = 2.0
+DEFAULT_OCULUS_SETTLE_S = 10.0
 
 MODE_NOLIMITS = "nolimits"
 MODE_SPACECOASTER = "spacecoaster"
@@ -299,8 +299,23 @@ def select_sim(manager: WindowsSimManager, sim_key: str) -> None:
         raise RuntimeError(detail)
 
 
+def _confirm_launch_completed(manager: WindowsSimManager) -> None:
+    """The local test has no SHS service thread to poll the launch guard."""
+    deadline = time.monotonic() + 10.0
+    while manager.pending_sim:
+        manager.service_pending_launch()
+        if not manager.pending_sim:
+            break
+        if manager.launch_status.startswith("Launch blocked:") or time.monotonic() >= deadline:
+            raise RuntimeError(f"Simulator launch is still pending: {manager.launch_status}")
+        time.sleep(POLL_S)
+    if manager.launch_error:
+        raise RuntimeError(manager.launch_error)
+
+
 def restart_sim(manager: WindowsSimManager, sim_key: str) -> None:
     """Close the selected simulator if running, then start/select it again."""
+    _confirm_launch_completed(manager)
     if manager.is_running(sim_key):
         ok, detail = manager.close_sim(sim_key)
         print(f"  close {sim_key}: {detail}", flush=True)
@@ -310,7 +325,7 @@ def restart_sim(manager: WindowsSimManager, sim_key: str) -> None:
 
 
 def _spacecoaster_exe(manager: WindowsSimManager) -> Path:
-    """Read the executable path from the configured SpaceCoaster start batch."""
+    """Resolve the formal Python launcher or an older direct-exe batch."""
     cfg = manager.sims["spacecoaster"]
     if not cfg.start_batch:
         raise RuntimeError("SpaceCoaster has no start_batch configured")
@@ -324,6 +339,9 @@ def _spacecoaster_exe(manager: WindowsSimManager) -> Path:
         line = raw_line.strip()
         if not line or line.casefold().startswith(("rem ", "::")):
             continue
+        if "start_spacecoaster.py" in line.casefold():
+            from sim_host_service.sims.start_spacecoaster import EXE
+            return EXE
         match = _SPACECOASTER_EXE_RE.search(line)
         if match:
             return Path(os.path.expandvars(match.group(1)))
@@ -402,6 +420,7 @@ def launch_spacecoaster_with_log(
 
 
 def _close_if_running(manager: WindowsSimManager, sim_key: str) -> None:
+    _confirm_launch_completed(manager)
     if not manager.is_running(sim_key):
         return
     ok, detail = manager.close_sim(sim_key)
@@ -453,6 +472,7 @@ def run_nolimits_cycles(manager: WindowsSimManager, *, cycles: int, timeout_s: f
         print(f"\n=== Cycle {cycle}: NoLimits2 restart ===", flush=True)
         restart_sim(manager, "nolimits2")
         elapsed = wait_for_nolimits_ready(timeout_s)
+        _confirm_launch_completed(manager)
         print(f"  NoLimits2 READY TO START after {elapsed:.1f}s", flush=True)
     return cycle
 
@@ -502,6 +522,7 @@ def run_alternate_cycles(
         print(f"\n=== Cycle {cycle}: NoLimits2 ===", flush=True)
         select_sim(manager, "nolimits2")
         elapsed = wait_for_nolimits_ready(timeout_s)
+        _confirm_launch_completed(manager)
         print(f"  NoLimits2 READY TO START after {elapsed:.1f}s", flush=True)
 
         print(f"\n=== Cycle {cycle}: SpaceCoaster ===", flush=True)
