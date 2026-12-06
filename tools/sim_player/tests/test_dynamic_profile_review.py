@@ -1,4 +1,4 @@
-# test_dynamic_profile_review.py ver 1
+# test_dynamic_profile_review.py ver 2
 """Profile-aware review tests; synthetic fixtures, production math, no GUI needed."""
 from __future__ import annotations
 from dataclasses import replace
@@ -267,6 +267,85 @@ def test_raw_causal_replay_matches_saved_study(bundle,index):
         assert raw.dynamic_profile['source']=='raw causal replay'
         assert any(f.analysis['dynamic']['profile_lag_s'] is not None for f in raw.frames)
         assert guard.attempts==0
+
+
+@pytest.fixture
+def extended_bundle(bundle,tmp_path):
+    """Real diagnostic generation for a schema/2 Ground-Loading profile."""
+    from tools.nl2_sync.profile import GROUND_LOADING_ROLL_6X_POLICY
+    src=bundle.profiles[2].parent;dest=tmp_path/'roll6';shutil.copytree(src,dest)
+    old=DynamicProfile.load(dest/'profile.json')
+    metadata=deepcopy_json(old.metadata);metadata['gain_policy']=GROUND_LOADING_ROLL_6X_POLICY
+    gains=np.array(old.gains,copy=True);gains[:,3]=[3.,6.,3.]
+    profile=DynamicProfile(old.time,gains,old.fallback,old.identity,metadata)
+    (dest/'profile.json').unlink();profile.save(dest/'profile.json')
+    trace=read_trial(bundle.trial)
+    with NoNetwork() as guard:
+        series=prepare(ROOT,trace,trace,'platform_v2','sine')
+        data=calculate(series,Geometry('platform_v2',0.),profile)
+        write_table(dest/(bundle.capture+'_dynamic_diagnostics.csv'),list(diagnostic_rows(data,series)))
+        assert guard.attempts==0
+    return SimpleNamespace(path=dest/'profile.json',profile=profile,capture=bundle.capture,trial=bundle.trial)
+
+
+def test_ground_roll6_saved_and_raw_visualizer_parity(extended_bundle):
+    b=extended_bundle;spec=ReviewSpec(b.path,b.capture)
+    assert profile_choice(b.path).platform=='platform_v2'
+    with NoNetwork() as guard:
+        saved=build_recording(spec)
+        raw=build_recording(replace(spec,trial_path=b.trial))
+        assert raw.times==saved.times
+        assert max(f.analysis['dynamic']['multipliers'][3] for f in saved.frames)>5.9
+        assert [f.muscle_lengths_mm for f in raw.frames]==[f.muscle_lengths_mm for f in saved.frames]
+        assert np.allclose([f.processed_axes for f in raw.frames],[f.processed_axes for f in saved.frames])
+        assert saved.dynamic_profile['parity']['max_requested_difference_mm']<1e-6
+        assert guard.attempts==0
+
+
+@pytest.mark.parametrize('axis,value',[('surge',2.001),('roll',6.001),('yaw',2.001)])
+def test_extended_diagnostics_still_reject_out_of_policy_axes(extended_bundle,tmp_path,axis,value):
+    b=extended_bundle
+    with (b.path.parent/(b.capture+'_dynamic_diagnostics.csv')).open() as stream:
+        rows=list(csv.DictReader(stream))
+    rows[20]['multiplier_'+axis]=str(value)
+    path=tmp_path/'invalid_diagnostic.csv';write_table(path,rows)
+    with pytest.raises(ValueError,match='per-axis gain limits'):
+        read_diagnostics(path,b.profile)
+
+
+def test_extended_diagnostic_ceiling_allows_only_float_roundoff(extended_bundle,tmp_path):
+    b=extended_bundle
+    with (b.path.parent/(b.capture+'_dynamic_diagnostics.csv')).open() as stream:
+        rows=list(csv.DictReader(stream))
+    i=max(range(len(rows)),key=lambda j:float(rows[j]['multiplier_roll']))
+    value=np.nextafter(6.,np.inf)
+    rows[i]['multiplier_roll']=str(value)
+    rows[i]['requested_normalized_roll']=str(float(rows[i]['post_washout_roll'])*value)
+    path=tmp_path/'roundoff.csv';write_table(path,rows)
+    assert read_diagnostics(path,b.profile).gains[i,3]==value
+    rows[i]['multiplier_roll']='6.000000002'
+    write_table(tmp_path/'overflow.csv',rows)
+    with pytest.raises(ValueError,match='per-axis gain limits'):
+        read_diagnostics(tmp_path/'overflow.csv',b.profile)
+
+
+def test_gain_plot_uses_same_axis_scales_for_extended_and_legacy_comparison(bundle):
+    from tools.nl2_sync.profile import multiplier_limits,GROUND_LOADING_ROLL_6X_POLICY
+    legacy=DynamicProfile.load(bundle.profiles[2])
+    metadata=deepcopy_json(legacy.metadata);metadata['gain_policy']=GROUND_LOADING_ROLL_6X_POLICY
+    gains=np.array(legacy.gains,copy=True);gains[:,3]=6.
+    extended=DynamicProfile(legacy.time,gains,legacy.fallback,legacy.identity,metadata)
+    def record(profile):
+        return SimpleNamespace(dynamic_profile={'profile':profile.to_dict()},
+            frames=[SimpleNamespace(analysis={'dynamic':{'multipliers':profile.lookup(30.)}})])
+    method=_method(ROOT/'tools/sim_player/dynamic_panel.py','GainPlot','set_recording',
+                   {'np':np,'multiplier_limits':multiplier_limits})
+    plot=SimpleNamespace(update=lambda:None)
+    method(plot,record(legacy),record(extended))
+    assert tuple(plot.gain_limits)==(2.,2.,2.,6.,2.,2.)
+    assert plot.other[0,3]==6.
+    method(plot,record(legacy))
+    assert tuple(plot.gain_limits)==(2.,)*6
 
 
 def test_raw_trial_identity_checked(bundle,tmp_path):

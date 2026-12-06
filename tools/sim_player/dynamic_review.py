@@ -1,4 +1,4 @@
-# dynamic_review.py ver 2
+# dynamic_review.py ver 3
 """Profile-aware, offline review of Phase 1 output. No Qt or hardware I/O.
 
 Saved-study mode consumes *post-washout* diagnostics, not telemetry. It never
@@ -34,6 +34,9 @@ STATUSES = {'xyz','orientation','stationary_time','stale','waiting','lost','reac
             'time_fallback','lost_hold','lost_time','reacquired_xyz','reacquired_orientation',
             'reacquired_stationary_time','no_fresh_telemetry','disabled'}
 REVIEW_SCHEMA = 'sim_player.dynamic-review/1'
+# Serialized convex interpolation can exceed a knot ceiling by one float ULP.
+# This is a diagnostic comparison tolerance, not an enlarged profile limit.
+DIAGNOSTIC_GAIN_TOLERANCE = 1e-9
 
 
 class ReviewCancelled(Exception):
@@ -224,8 +227,8 @@ def read_diagnostics(path, profile):
     if np.any(np.diff(times) <= 0) or not np.allclose(np.diff(times), .05, atol=1e-7, rtol=0):
         raise ValueError('Diagnostic ticks must increase at the recorded 20 Hz rate')
     post = matrix('post_washout_{}'); gains = matrix('multiplier_{}')
-    if (gains < 0).any() or (gains > 2).any():
-        raise ValueError('Diagnostic multipliers exceed 0..2')
+    if (gains < 0).any() or (gains > np.asarray(profile.gain_limits)+DIAGNOSTIC_GAIN_TOLERANCE).any():
+        raise ValueError('Diagnostic multipliers exceed the profile per-axis gain limits')
     if not np.allclose(post*gains, matrix('requested_normalized_{}'), atol=1e-9, rtol=1e-9):
         raise ValueError('Diagnostic request does not equal post-washout value times multiplier')
     # A fallback transition is a convex combination. The blend/packet age are

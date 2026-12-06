@@ -1,4 +1,4 @@
-# profile.py ver 1
+# profile.py ver 2
 """Validated, offline research motion profiles. No hardware or file I/O per tick.
 
 Six non-negative multipliers are applied AFTER TelemetryConfig.process and
@@ -14,8 +14,27 @@ from pathlib import Path
 import numpy as np
 
 SCHEMA = 'poc.nl2.dynamic-profile/1'
+EXTENDED_SCHEMA = 'poc.nl2.dynamic-profile/2'
+GROUND_LOADING_ROLL_6X_POLICY = 'ground_loading_roll_6x_v1'
+LEGACY_GAIN_LIMITS = (2., 2., 2., 2., 2., 2.)
+GROUND_LOADING_ROLL_6X_LIMITS = (2., 2., 2., 6., 2., 2.)
 AXES = ('surge', 'sway', 'heave', 'roll', 'pitch', 'yaw')
 STAGE = 'post_washout_pre_norm_to_real'
+
+
+def multiplier_limits(identity, metadata):
+    """Resolve an explicit, fixed policy; arbitrary per-axis overrides are invalid.
+
+    Legacy profiles retain their 0..2 envelope. The only extension is an
+    opt-in Ground-Loading roll ceiling; it changes no physical motion limit.
+    """
+    if 'gain_policy' not in metadata:
+        return LEGACY_GAIN_LIMITS
+    if metadata['gain_policy'] != GROUND_LOADING_ROLL_6X_POLICY:
+        raise ValueError('Unsupported dynamic profile gain policy')
+    if identity.get('platform') != 'platform_v2':
+        raise ValueError('The 6x roll gain policy requires Ground-Loading platform_v2')
+    return GROUND_LOADING_ROLL_6X_LIMITS
 
 
 def digest_json(value):
@@ -49,6 +68,8 @@ class DynamicProfile:
     metadata: dict
 
     def __post_init__(self):
+        if not isinstance(self.identity, dict) or not isinstance(self.metadata, dict):
+            raise ValueError('Profile identity and metadata must be dictionaries')
         self.time = np.array(self.time, dtype=float, copy=True)
         self.gains = np.array(self.gains, dtype=float, copy=True)
         self.fallback = np.array(self.fallback, dtype=float, copy=True)
@@ -60,8 +81,13 @@ class DynamicProfile:
             raise ValueError('Profile values must be finite')
         if self.time[0] != 0. or np.any(np.diff(self.time)<=0):
             raise ValueError('Profile starts at zero and reference times increase strictly')
-        if np.any(self.gains<0) or np.any(self.gains>2) or np.any(self.fallback<0) or np.any(self.fallback>2):
-            raise ValueError('Research multiplier range is 0..2, not unlimited amplification')
+        self._gain_limits = multiplier_limits(self.identity, self.metadata)
+        self._schema = EXTENDED_SCHEMA if 'gain_policy' in self.metadata else SCHEMA
+        if np.any(self.gains<0) or np.any(self.gains>self._gain_limits):
+            raise ValueError('Profile multipliers exceed declared per-axis gain limits: '
+                             + str(self._gain_limits))
+        if np.any(self.fallback<0) or np.any(self.fallback>2):
+            raise ValueError('Fallback multiplier range remains 0..2 on every axis')
         required = ('park','platform','reference_sha256','processing_sha256')
         if any(not isinstance(self.identity.get(k),str) or not self.identity[k] for k in required):
             raise ValueError('Incomplete profile identity')
@@ -78,6 +104,11 @@ class DynamicProfile:
         self.metadata=json.loads(json.dumps(self.metadata, allow_nan=False))
         for a in (self.time,self.gains,self.fallback):a.flags.writeable=False
 
+    @property
+    def gain_limits(self):
+        """Validated immutable limits, in AXES order; fallback always stays <=2."""
+        return self._gain_limits
+
     def lookup(self, phase):
         if not math.isfinite(float(phase)):
             raise ValueError('Nonfinite reference progress')
@@ -92,7 +123,7 @@ class DynamicProfile:
                 raise ValueError('Profile compatibility mismatch: '+key)
 
     def to_dict(self):
-        data={'schema':SCHEMA,'axes':list(AXES),'application_stage':STAGE,
+        data={'schema':self._schema,'axes':list(AXES),'application_stage':STAGE,
                 'interpolation':'smoothstep_c1','status':'offline_research_only',
                 'anticipation_s':0.,'identity':self.identity,
                 'reference_time_s':self.time.tolist(),'multipliers':self.gains.tolist(),
@@ -113,7 +144,7 @@ class DynamicProfile:
         if p.stat().st_size>10_000_000:
             raise ValueError('Unreasonably large profile')
         data=json.loads(p.read_text(encoding='utf-8'))
-        if (data.get('schema')!=SCHEMA or data.get('axes')!=list(AXES)
+        if (data.get('schema') not in (SCHEMA, EXTENDED_SCHEMA) or data.get('axes')!=list(AXES)
                 or data.get('application_stage')!=STAGE
                 or data.get('interpolation')!='smoothstep_c1'
                 or data.get('status')!='offline_research_only'
@@ -124,6 +155,8 @@ class DynamicProfile:
             raise ValueError('Profile content checksum mismatch; regenerate/revalidate edited profiles')
         result=cls(data['reference_time_s'],data['multipliers'],data['fallback_multipliers'],
                    data['identity'],data.get('metadata',{}))
+        if data['schema'] != result._schema:
+            raise ValueError('Profile schema and explicit gain policy disagree')
         if identity is not None:result.assert_compatible(identity)
         return result
 

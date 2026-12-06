@@ -1,4 +1,4 @@
-#dynamic_panel.py ver 1
+#dynamic_panel.py ver 2
 """Qt6 read-only gain and progress displays; all calculations are cached."""
 from __future__ import annotations
 import math
@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt,QRectF,QPointF,pyqtSignal
 from PyQt6.QtGui import QColor,QPainter,QPen,QPainterPath
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QLabel,QTableWidget,QTableWidgetItem,QHeaderView,QPushButton,QScrollArea,QAbstractItemView
 from .tuning import tuning_metrics
+from tools.nl2_sync.profile import multiplier_limits
 
 AXES=('Surge','Sway','Heave','Roll','Pitch','Yaw')
 from .task_workspace_models import AXIS_COLORS
@@ -25,6 +26,12 @@ class GainPlot(QWidget):
         self.recording=recording;self.alternate=alternate
         self.values=(np.array([f.analysis['dynamic']['multipliers'] for f in recording.frames]) if recording else None)
         self.other=(np.array([f.analysis['dynamic']['multipliers'] for f in alternate.frames]) if alternate else None)
+        self.gain_limits=np.full(6,2.)
+        for source in (recording,alternate):
+            if source is None:continue
+            profile=(source.dynamic_profile or {}).get('profile',{})
+            self.gain_limits=np.maximum(self.gain_limits,multiplier_limits(
+                profile.get('identity',{}),profile.get('metadata',{})))
         self.update()
 
     def set_current(self,seconds):self.current_s=float(seconds);self.update()
@@ -35,18 +42,21 @@ class GainPlot(QWidget):
             p.setPen(QColor('#c4d1dd'));p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,'Open a dynamic profile to view gain curves');return
         left=74.;right=max(left+5.,self.width()-22.);top=36.;bottom=max(top+6.,self.height()-28.)
         h=(bottom-top)/6.;duration=max(.001,self.recording.duration)
-        p.setPen(QColor('#dbe7ef'));p.drawText(12,20,'Applied multipliers 0-200% | solid = active, dashed = comparison')
+        scale=('roll 0-600%; others 0-200%' if self.gain_limits[3]>2 else '0-200%')
+        p.setPen(QColor('#dbe7ef'));p.drawText(12,20,'Applied multipliers '+scale+' | solid = active, dashed = comparison')
         indices=np.linspace(0,len(self.recording.times)-1,min(len(self.recording.times),max(300,int(right-left)*2)),dtype=int)
         for axis in range(6):
             y=top+axis*h
-            p.setPen(QPen(QColor('#354655'),1));p.drawLine(QPointF(left,y+h/2),QPointF(right,y+h/2))
+            limit=float(self.gain_limits[axis])
+            unity_y=y+h-3-(h-6)/limit
+            p.setPen(QPen(QColor('#354655'),1));p.drawLine(QPointF(left,unity_y),QPointF(right,unity_y))
             p.setPen(QColor(COLORS[axis]));p.drawText(QRectF(4,y,66,h),Qt.AlignmentFlag.AlignVCenter,AXES[axis])
             for values,color,dash in ((self.other,COLORS[axis],True),(self.values,COLORS[axis],False)):
                 if values is None:continue
                 path=QPainterPath()
                 for k,i in enumerate(indices):
                     x=left+(right-left)*self.recording.times[i]/duration
-                    yy=y+h-3-(h-6)*max(0.,min(2.,float(values[i,axis])))/2.
+                    yy=y+h-3-(h-6)*max(0.,min(limit,float(values[i,axis])))/limit
                     if k==0:path.moveTo(x,yy)
                     else:path.lineTo(x,yy)
                 pen=QPen(QColor(color),1.2)

@@ -1,4 +1,4 @@
-#runtime_dependencies.txt ver 14
+#runtime_dependencies.txt ver 15
 # Runtime-version baseline established at global release v239.
 # Format: relative path|apps|last_runtime_release
 # Apps are poc, analyzer, or poc,analyzer.
@@ -91,7 +91,7 @@ tools/nl2_obs_recorder.py|analyzer|239
 tools/nl2_sync/__init__.py|analyzer|239
 tools/nl2_sync/host.py|analyzer|239
 tools/nl2_sync/matcher.py|analyzer|239
-tools/nl2_sync/profile.py|analyzer|239
+tools/nl2_sync/profile.py|poc,analyzer|258
 tools/nl2_sync/validation.py|analyzer|239
 tools/nl2_sync_benchmark/__init__.py|analyzer|239
 tools/nl2_sync_benchmark/__main__.py|analyzer|239
@@ -125,9 +125,9 @@ tools/sim_player/dynamic_browser.py|analyzer|239
 tools/sim_player/dynamic_export_inventory.py|analyzer|239
 tools/sim_player/dynamic_optimization.py|analyzer|239
 tools/sim_player/dynamic_optimizer.py|analyzer|239
-tools/sim_player/dynamic_panel.py|analyzer|239
+tools/sim_player/dynamic_panel.py|analyzer|258
 tools/sim_player/dynamic_replay.py|analyzer|239
-tools/sim_player/dynamic_review.py|analyzer|254
+tools/sim_player/dynamic_review.py|analyzer|258
 tools/sim_player/dynamic_ride_studies.py|analyzer|239
 tools/sim_player/dynamic_ride_workspace.py|analyzer|239
 tools/sim_player/dynamic_source.py|analyzer|239

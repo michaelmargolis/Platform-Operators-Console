@@ -1,8 +1,8 @@
-<!-- POC_DYNAMIC_PREPARATION_V202.md ver 6 -->
+<!-- POC_DYNAMIC_PREPARATION_V202.md ver 7 -->
 # Dynamic ride preparation and POC import - current workflow
 
 This document describes the current Analyzer-to-POC workflow, introduced in
-v202 and updated through POC v224 / MDX Ride Analyzer v0.2.29.
+v202 and updated through POC / MDX Ride Analyzer v258.
 
 ## Terminology
 
@@ -92,7 +92,7 @@ support later profile-generation experiments.
    the platform's working ride catalogue before commissioning.
 2. Transfer Analyzer-exported ZIPs into `exports/dynamic_candidates/` on the POC
    (or choose another folder from the import window). Open **Profile > Import
-   dynamic candidate ZIP...**.
+   dynamic candidates...**.
 3. The chooser scans package manifests and shows only valid candidates for the
    POC's currently selected physical platform. Packages for the other platform,
    malformed/non-candidate ZIPs, and candidates already present in this platform
@@ -118,3 +118,13 @@ commissioning adjustment is deliberately bounded to 5-75 mm. It applies to
 static and dynamic rides and can only be changed while fully parked and
 deactivated. It does not move the platform directly or change CAD geometry.
 After any change, verify the actual physical clearance before dispatch.
+
+## Ground-Loading 6x roll/yaw candidates
+
+The optional v258 profiles described in [GROUND_LOADING_ROLL_YAW_6X.md](GROUND_LOADING_ROLL_YAW_6X.md)
+use a declared roll-only gain extension. They require the v258 profile loader on
+both POC and Analyzer. Their 6x ceiling is a multiplier applied to the processed
+roll signal; the configured roll-axis limit and all workspace limits still
+apply. The ordinary preparation wizard continues to generate its existing
+2x profiles. Use the supplied candidate ZIPs and study folder to review these
+specific roll/yaw fits rather than regenerating them with that wizard.

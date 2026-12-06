@@ -1,4 +1,11 @@
-# changelog.txt ver 100
+# changelog.txt ver 101
+
+
+Global release v258 - POC runtime v258 / MDX Ride Analyzer runtime v258 - Ground-Loading roll/yaw profile extension - 2026-12-06
+- Add an explicit Ground-Loading-only dynamic gain policy, ground_loading_roll_6x_v1, serialized as poc.nl2.dynamic-profile/2. It permits roll multipliers up to 6 while the other five axes and every fallback multiplier remain within 0..2. Legacy schema/1 profiles retain their original serialization and limits; ordinary profile generation retains its existing 2x default.
+- Use the same declared per-axis limits in Analyzer diagnostic validation, allowing only a 1e-9 comparison tolerance for serialized interpolation roundoff, and display roll gains on a 0-600% scale for extended profiles. Keep strict profile knot bounds, all configured physical-axis bounds, actuator/floor/workspace guards, synchronisation and fallback playback unchanged. Classify the shared profile loader as a runtime dependency of both applications.
+- Supply separately qualified smooth Ground-Loading candidates for Mdx Logo Coaster and Blackbird through the existing append-only candidate ZIP import, together with saved diagnostic recordings for Analyzer/Visualizer review. Fit roll/yaw jointly with a 6x roll ceiling, preserve surge/sway/heave/pitch gain curves and static fallback, and retain yaw where the roll objective allows. Refer to docs/GROUND_LOADING_ROLL_YAW_6X.md and the accompanying validation results for the exact fit, replay and transition checks and measured performance.
+- Add targeted loader, packaging/runtime and Analyzer regression coverage. These are offline candidates for review and commissioning; this release does not install them into an existing live catalogue, change a preferred variant, or certify physical actuator rates. POC and Analyzer both advance to v258. SHS code is unchanged (dashboard composite 257 : 20).
 
 
 Global release v257 - POC runtime v257 / MDX Ride Analyzer runtime v257 - NoLimits attraction mode on startup - 2026-12-05
