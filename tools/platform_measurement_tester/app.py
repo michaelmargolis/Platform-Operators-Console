@@ -1,0 +1,743 @@
+"""PyQt5 measurement-only tester. No Festo, motion, or runtime imports."""
+import argparse
+import csv
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import time
+
+from PyQt5 import QtCore, QtGui, QtWidgets as Q
+from .plots import Plot
+from .recording import Recording
+
+from . import __version__
+from .acquisition import SerialInput, TcpInput
+from .measurement import (POINTS, FRESH_S, SKEW_S, History, axis_mapping, geometry,
+                          gravity_up, tilt, predict, encoder_window, attitude_window,
+                          circular_difference, comparison)
+from .protocols import EncoderParser, WitParser
+
+FIELDS = [
+    "utc", "kind", "case_id", "reference", "encoder_channel", "encoder_sign",
+    "encoder_raw_mm", "encoder_zero_mm", "encoder_height_mm", "encoder_millis",
+    "encoder_host_s", "imu_host_s", "skew_s", "imu_roll_raw_deg", "imu_pitch_raw_deg",
+    "imu_yaw_raw_deg", "roll_deg", "pitch_deg", "zero_roll_deg", "zero_pitch_deg",
+    "roll_delta_deg", "pitch_delta_deg", "accel_x_g", "accel_y_g", "accel_z_g",
+    "gyro_x_dps", "gyro_y_dps", "gyro_z_dps", "axis_map", "geometry",
+    "height_FL_mm", "height_FR_mm", "height_RC_mm", "min_sampled_lift_mm",
+    "window_s", "encoder_span_mm", "tilt_span_deg", "stable",
+    "reference_prediction_mm", "validation_error_mm", "assessment",
+]
+DEFAULT_CONFIG = Path.home() / ".platform_measurement_tester.json"
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def fmt(value, decimals=2):
+    return "—" if value is None or value == "" else f"{value:.{decimals}f}"
+
+
+class Tester(Q.QWidget):
+    def __init__(self, config):
+        super().__init__()
+        self.config = Path(config)
+        self.setWindowTitle(f"Platform Measurement Tester {__version__} — measurement only")
+        self.resize(960, 850)
+        self.enc = self.imu = None
+        self.ep, self.ip = EncoderParser(), WitParser()
+        self.eh, self.ah, self.acc, self.gyro = (History() for _ in range(4))
+        self.ezero = self.azero = None
+        self.last_millis = None
+        self.points = None
+        self.mapping = axis_mapping("X,Y,Z")
+        self.map_text = "X,Y,Z"
+        self.baselines = {}
+        self.recording = None
+        self.current = None
+        self.sessions = []
+        self.recovery = self.config.resolve().parent / (self.config.stem + "_recovery")
+        self.last_plot = 0.0
+        self.last_log = None
+        self.last_error = {"encoder": "", "imu": ""}
+        self._build()
+        self._load_config()
+        self._restore_sessions()
+        self._enable_controls()
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(25)
+
+    def _readout(self, width=13, large=False):
+        w=Q.QLabel("—")
+        font=QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+        font.setStyleHint(QtGui.QFont.Monospace); font.setFixedPitch(True)
+        if large: font.setPointSize(17); font.setBold(True)
+        w.setFont(font)
+        fm=QtGui.QFontMetrics(font)
+        w.setFixedWidth(fm.horizontalAdvance("0"*width)+8)
+        w.setFixedHeight(fm.height()+6)
+        w.setAlignment(QtCore.Qt.AlignRight|QtCore.Qt.AlignVCenter)
+        return w
+
+    def _fixed_status(self, label=""):
+        w=Q.QLabel(label)
+        w.setSizePolicy(Q.QSizePolicy.Ignored,Q.QSizePolicy.Fixed)
+        w.setMinimumHeight(w.fontMetrics().height()+5)
+        return w
+
+    def _build(self):
+        outer=Q.QVBoxLayout(self)
+        self.tabs=Q.QTabWidget(); outer.addWidget(self.tabs,1)
+        setup=Q.QWidget(); capture=Q.QWidget(); review=Q.QWidget()
+        self.tabs.addTab(setup,"Setup")
+        self.tabs.addTab(capture,"Capture")
+        self.tabs.addTab(review,"Review && Save")
+        self.tabs.currentChanged.connect(lambda _: self._review() if self.tabs.currentIndex()==2 else None)
+        layout=Q.QVBoxLayout(setup)
+        devices=Q.QHBoxLayout(); layout.addLayout(devices)
+        eg,ig=Q.QGroupBox("Linear encoder (Teensy)"),Q.QGroupBox("Inclinometer (JY901)")
+        devices.addWidget(eg,1); devices.addWidget(ig,1)
+        e,i=Q.QFormLayout(eg),Q.QFormLayout(ig); self.eform=e
+        self.transport=Q.QComboBox(); self.transport.addItems(["Serial","TCP"])
+        self.eport=Q.QComboBox(); self.eport.setEditable(True)
+        self.ebaud=Q.QSpinBox(); self.ebaud.setRange(1200,1000000); self.ebaud.setValue(57600)
+        self.host=Q.QLineEdit("192.168.1.126")
+        self.tport=Q.QSpinBox(); self.tport.setRange(1,65535); self.tport.setValue(10016)
+        self.ch=Q.QSpinBox(); self.ch.setRange(0,5)
+        self.invert=Q.QCheckBox("Invert encoder direction")
+        self.invert.setToolTip("Check if the raw encoder count decreases when the platform rises. Raw CSV data stays unchanged.")
+        self.iport=Q.QComboBox(); self.iport.setEditable(True)
+        self.ibaud=Q.QSpinBox(); self.ibaud.setRange(1200,1000000); self.ibaud.setValue(115200)
+        self.ebtn=Q.QPushButton("Connect encoder"); self.ibtn=Q.QPushButton("Connect IMU")
+        self.ebtn.clicked.connect(lambda:self._connect("encoder"))
+        self.ibtn.clicked.connect(lambda:self._connect("imu"))
+        for label,w in (("Transport",self.transport),("Serial port",self.eport),("Baud",self.ebaud),
+                        ("TCP host",self.host),("TCP port",self.tport),("Channel",self.ch)):
+            e.addRow(label,w)
+        e.addRow(self.invert); e.addRow(self.ebtn)
+        self.prec=Q.QPushButton("Request P2 / I50")
+        self.prec.clicked.connect(self._configure_encoder); e.addRow(self.prec)
+        self.eraw=self._readout(); e.addRow("Raw position (mm)",self.eraw)
+        self.esigned=self._readout(); e.addRow("Corrected position (mm)",self.esigned)
+        for label,w in (("Serial port",self.iport),("Baud",self.ibaud)):
+            i.addRow(label,w)
+        i.addRow(self.ibtn)
+        self.imap=Q.QLineEdit("X,Y,Z")
+        self.apply_map=Q.QPushButton("Apply axis mapping"); self.apply_map.clicked.connect(self._apply_mapping)
+        i.addRow("Platform axes from sensor",self.imap); i.addRow(self.apply_map)
+        self.iraw=self._readout(31); i.addRow("Raw R / P / Y (deg)",self.iraw)
+        self.itilt=self._readout(21); i.addRow("Mapped R / P (deg)",self.itilt)
+        self.refresh=Q.QPushButton("Refresh serial ports"); self.refresh.clicked.connect(self._ports); i.addRow(self.refresh)
+        self._ports()
+
+        geo=Q.QGroupBox("Measurement coordinates (mm) — +X forward, +Y left, +Z up")
+        gl=Q.QGridLayout(geo); layout.addWidget(geo)
+        for col,label in enumerate(["Point","X","Y","Z"]): gl.addWidget(Q.QLabel(label),0,col)
+        self.coord={}; self.heights={}
+        for row,p in enumerate(POINTS,1):
+            gl.addWidget(Q.QLabel(p),row,0); self.coord[p]=[]
+            for col in range(1,4):
+                field=Q.QLineEdit("0" if col==3 else "")
+                field.setPlaceholderText("Enter coordinate")
+                self.coord[p].append(field); gl.addWidget(field,row,col)
+        self.ref=Q.QComboBox(); self.ref.addItems(POINTS)
+        self.apply_geo=Q.QPushButton("Apply geometry"); self.apply_geo.clicked.connect(self._apply_geometry)
+        gl.addWidget(Q.QLabel("Encoder position"),4,0); gl.addWidget(self.ref,4,1)
+        gl.addWidget(self.apply_geo,4,2); self.geo_status=Q.QLabel("Geometry not configured"); gl.addWidget(self.geo_status,4,3)
+        sr=Q.QHBoxLayout(); layout.addLayout(sr)
+        self.save_config=Q.QPushButton("Save settings"); self.save_config.clicked.connect(self._save_config); sr.addWidget(self.save_config)
+        sr.addStretch()
+        self.window=Q.QDoubleSpinBox(); self.window.setRange(0.5,10); self.window.setValue(2); self.window.setSuffix(" s")
+        sr.addWidget(Q.QLabel("Average window")); sr.addWidget(self.window)
+        layout.addStretch()
+
+        cl=Q.QVBoxLayout(capture)
+        datum=Q.QHBoxLayout(); cl.addLayout(datum)
+        self.zero_both=Q.QPushButton("Zero both at seated datum"); self.zero_both.clicked.connect(lambda:self._zero(True,True))
+        self.ezero_btn=Q.QPushButton("Zero encoder"); self.ezero_btn.clicked.connect(lambda:self._zero(True,False))
+        self.izero_btn=Q.QPushButton("Zero inclination"); self.izero_btn.clicked.connect(lambda:self._zero(False,True))
+        for b in (self.zero_both,self.ezero_btn,self.izero_btn): datum.addWidget(b)
+        self.stability=self._fixed_status("Waiting for sensors"); datum.addWidget(self.stability,1)
+
+        readings=Q.QHBoxLayout(); cl.addLayout(readings)
+        height=Q.QGroupBox("Encoder"); tiltbox=Q.QGroupBox("Inclinometer"); estimates=Q.QGroupBox("Point lifts (mm)")
+        readings.addWidget(height,1); readings.addWidget(tiltbox,1); readings.addWidget(estimates,1)
+        h=Q.QFormLayout(height); t=Q.QFormLayout(tiltbox); g=Q.QFormLayout(estimates)
+        self.hlabel=Q.QLabel("Corrected (mm)"); self.hlabel.setFixedWidth(self.hlabel.fontMetrics().horizontalAdvance("Corrected (mm)")+3); self.eheight=self._readout(10,True); h.addRow(self.hlabel,self.eheight)
+        self.datum_status=self._fixed_status("Encoder not zeroed"); h.addRow(self.datum_status)
+        self.rlabel=Q.QLabel("Roll (deg)"); self.plabel=Q.QLabel("Pitch (deg)")
+        self.roll_live=self._readout(9,True); self.pitch_live=self._readout(9,True)
+        t.addRow(self.rlabel,self.roll_live); t.addRow(self.plabel,self.pitch_live)
+        self.idelta=self._fixed_status("IMU not zeroed"); t.addRow(self.idelta)
+        self.point_labels={}
+        for p in POINTS:
+            self.point_labels[p]=Q.QLabel(p); self.point_labels[p].setFixedWidth(self.point_labels[p].fontMetrics().horizontalAdvance("FL meas.")+4); self.heights[p]=self._readout(10)
+            g.addRow(self.point_labels[p],self.heights[p])
+        self.minimum=self._readout(10); g.addRow("Min. sampled",self.minimum)
+
+        options=Q.QHBoxLayout(); cl.addLayout(options)
+        self.span=Q.QComboBox(); self.span.addItems(["10","30","60","120"]); self.span.setCurrentText("30")
+        self.freeze=Q.QCheckBox("Freeze plots")
+        self.show_est=Q.QCheckBox("Show point estimates")
+        self.hscale=Q.QComboBox(); self.hscale.addItems(["Auto","0 to 200 mm","-5 to 30 mm","-1 to 1 mm"])
+        self.iscale=Q.QComboBox(); self.iscale.addItems(["Auto","± 0.1°","± 0.5°","± 2°","± 10°"])
+        for name,w in (("Time (s)",self.span),("Height scale",self.hscale),("Tilt scale",self.iscale)):
+            options.addWidget(Q.QLabel(name)); options.addWidget(w)
+        options.addWidget(self.freeze); options.addWidget(self.show_est); options.addStretch()
+        self.hplot=Plot("Encoder position / lift","mm",[("Encoder","#3485dc"),("FL","#a45dcb"),("FR","#e39b36"),("RC","#269d76")])
+        self.iplot=Plot("Mapped or relative inclination","deg",[("Roll","#d98924"),("Pitch","#229c76")])
+        cl.addWidget(self.hplot,1); cl.addWidget(self.iplot,1)
+        for box in (self.span,self.hscale,self.iscale): box.currentIndexChanged.connect(self._plot_options)
+        self.show_est.toggled.connect(self._plot_options)
+        self._plot_options()
+        self.freeze.toggled.connect(lambda _:self._plot_options())
+
+        cg=Q.QGroupBox("Recording and snapshots"); c=Q.QGridLayout(cg); cl.addWidget(cg)
+        self.case=Q.QLineEdit(); self.case.setPlaceholderText("Case ID e.g. 100kg-H050-level-up")
+        self.role=Q.QComboBox(); self.role.addItems(["Bench / reading","Reference","Independent check"])
+        self.log_btn=Q.QPushButton("Start recording"); self.log_btn.clicked.connect(self._log_toggle)
+        self.capture_btn=Q.QPushButton("Snapshot (averaged)"); self.capture_btn.clicked.connect(self._capture)
+        self.rec_status=self._fixed_status("Not recording")
+        c.addWidget(self.log_btn,0,0); c.addWidget(self.rec_status,0,1,1,2)
+        c.addWidget(self.role,1,0); c.addWidget(self.case,1,1); c.addWidget(self.capture_btn,1,2)
+
+        rv=Q.QVBoxLayout(review)
+        sel=Q.QHBoxLayout(); rv.addLayout(sel)
+        sel.addWidget(Q.QLabel("Session"))
+        self.session_select=Q.QComboBox(); sel.addWidget(self.session_select,1)
+        self.session_select.currentIndexChanged.connect(self._review)
+        self.new_capture=Q.QPushButton("New snapshot session"); self.new_capture.clicked.connect(self._new_capture_file); sel.addWidget(self.new_capture)
+        self.summary=self._fixed_status("No captures yet"); rv.addWidget(self.summary)
+        self.recovery_path=Q.QLineEdit(str(self.recovery)); self.recovery_path.setReadOnly(True)
+        rv.addWidget(Q.QLabel("Recovery files (automatically retained)")); rv.addWidget(self.recovery_path)
+        buttons=Q.QHBoxLayout(); rv.addLayout(buttons)
+        self.save_full=Q.QPushButton("Save full capture CSV"); self.save_full.clicked.connect(lambda:self._export("full"))
+        self.save_snap=Q.QPushButton("Save snapshots CSV"); self.save_snap.clicked.connect(lambda:self._export("snapshots"))
+        self.load_btn=Q.QPushButton("Load reference CSV"); self.load_btn.clicked.connect(self._load_reference)
+        for b in (self.save_full,self.save_snap,self.load_btn): buttons.addWidget(b)
+        self.result=Q.QLabel("Checks compare against a saved reference at another location."); self.result.setWordWrap(True); rv.addWidget(self.result)
+        self.table=Q.QTableWidget(0,9)
+        self.table.setHorizontalHeaderLabels(["Case","Type","Point","Encoder mm","Roll °","Pitch °","Predicted mm","Error mm","Assessment"])
+        rv.addWidget(Q.QLabel("Encoder: lift if zeroed, else corrected position. Angles: relative if zeroed, else mapped."))
+        self.table.horizontalHeader().setSectionResizeMode(Q.QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(0,Q.QHeaderView.Stretch)
+        self.table.setEditTriggers(Q.QAbstractItemView.NoEditTriggers)
+        rv.addWidget(self.table,1)
+
+        health=Q.QHBoxLayout(); outer.addLayout(health)
+        self.es=self._fixed_status("Disconnected"); self.istat=self._fixed_status("Disconnected")
+        health.addWidget(Q.QLabel("Encoder:")); health.addWidget(self.es,1)
+        health.addWidget(Q.QLabel("IMU:")); health.addWidget(self.istat,1)
+        self.msg=self._fixed_status("Measurement only — no platform control."); outer.addWidget(self.msg)
+        self.ch.valueChanged.connect(self._reset_encoder_datum)
+        self.invert.toggled.connect(self._reset_encoder_datum)
+        self.ref.currentIndexChanged.connect(self._reset_encoder_datum)
+        self.transport.currentIndexChanged.connect(self._enable_controls)
+
+    def _encoder_sign(self):
+        return -1 if self.invert.isChecked() else 1
+
+    def _clear_plots(self):
+        self.hplot.clear(); self.iplot.clear()
+
+    def _plot_options(self,*_):
+        self.hplot.span=self.iplot.span=int(self.span.currentText())
+        self.hplot.fixed=[None,(0,200),(-5,30),(-1,1)][self.hscale.currentIndex()]
+        self.iplot.fixed=[None,(-.1,.1),(-.5,.5),(-2,2),(-10,10)][self.iscale.currentIndex()]
+        self.hplot.enabled=[True]+[self.show_est.isChecked() and p!=self.ref.currentText() for p in POINTS]
+        self.hplot.update(); self.iplot.update()
+
+    def _ports(self):
+        try:
+            from serial.tools.list_ports import comports
+            ports=[p.device for p in comports()]
+        except ImportError:
+            ports=[]
+        for combo in (self.eport,self.iport):
+            selected=combo.currentText()
+            combo.clear(); combo.addItems(ports)
+            combo.setEditText(selected or (ports[0] if ports else ""))
+
+    def _notice(self,msg):
+        self.msg.setText(msg); self.msg.setToolTip(msg)
+
+    def _reset_encoder_datum(self,*_):
+        self.ezero=None
+        self.eh.clear(); self._clear_plots(); self._plot_options()
+        self._notice("Encoder zero cleared; establish seated datum at the selected point.")
+
+    def _apply_mapping(self):
+        try:
+            mapping=axis_mapping(self.imap.text())
+        except ValueError as ex:
+            self._notice(str(ex)); return False
+        self.mapping=mapping
+        self.map_text=",".join((("-" if s<0 else "")+"XYZ"[j]) for j,s in mapping)
+        self.imap.setText(self.map_text)
+        self.azero=None; self.ah.clear(); self._clear_plots()
+        self._notice("Axis mapping applied; zero inclination again.")
+        return True
+
+    def _apply_geometry(self):
+        try:
+            points=geometry({p:[v.text() for v in self.coord[p]] for p in POINTS})
+        except ValueError as ex:
+            self._notice(str(ex)); return False
+        self.points=points; self._clear_plots()
+        self.geo_status.setText("Configured")
+        self._notice("Geometry applied.")
+        return True
+
+    def _settings(self):
+        return {"transport":self.transport.currentText(), "encoder_port":self.eport.currentText(),
+                "encoder_baud":self.ebaud.value(), "host":self.host.text(), "tcp_port":self.tport.value(),
+                "channel":self.ch.value(), "sign":str(self._encoder_sign()), "invert":self.invert.isChecked(), "imu_port":self.iport.currentText(),
+                "imu_baud":self.ibaud.value(), "axis_mapping":self.map_text,
+                "geometry":self.points, "reference":self.ref.currentText(),"window_s":self.window.value()}
+
+    def _save_config(self):
+        try:
+            self.config.parent.mkdir(parents=True,exist_ok=True)
+            self.config.write_text(json.dumps(self._settings(),indent=2),encoding="utf-8")
+            self._notice(f"Settings saved: {self.config}")
+        except OSError as ex:
+            self._notice(f"Settings save failed: {ex}")
+
+    def _load_config(self):
+        if not self.config.exists():
+            return
+        try:
+            d=json.loads(self.config.read_text(encoding="utf-8"))
+            for w,k in ((self.transport,"transport"),(self.ref,"reference")):
+                if k in d: w.setCurrentText(str(d[k]))
+            for w,k in ((self.eport,"encoder_port"),(self.iport,"imu_port")):
+                if k in d: w.setEditText(str(d[k]))
+            for w,k in ((self.ebaud,"encoder_baud"),(self.ibaud,"imu_baud"),(self.tport,"tcp_port"),
+                        (self.ch,"channel"),(self.window,"window_s")):
+                if k in d: w.setValue(d[k])
+            self.invert.setChecked(bool(d.get("invert",str(d.get("sign","+1"))=="-1")))
+            if "host" in d: self.host.setText(str(d["host"]))
+            if "axis_mapping" in d:
+                self.imap.setText(str(d["axis_mapping"]))
+                if not self._apply_mapping(): raise ValueError("Invalid IMU axis mapping")
+            if d.get("geometry") is not None:
+                g=geometry(d["geometry"])
+                for p,coords in g.items():
+                    for w,val in zip(self.coord[p],coords): w.setText(str(val))
+                self._apply_geometry()
+            self._notice("Settings loaded (datums intentionally not restored).")
+        except (OSError,ValueError,TypeError,KeyError) as ex:
+            self._notice(f"Settings not fully loaded: {ex}")
+
+    def _connect(self,kind):
+        attr="enc" if kind=="encoder" else "imu"
+        if getattr(self,attr) is not None:
+            self._disconnect(kind)
+            return
+        try:
+            if kind=="encoder":
+                if (self.transport.currentText()=="Serial" and self.imu is not None
+                        and self.eport.currentText().strip().casefold()==self.iport.currentText().strip().casefold()):
+                    raise ValueError("Select different serial ports")
+                if self.transport.currentText()=="TCP":
+                    stream=TcpInput(self.host.text().strip(),self.tport.value())
+                else:
+                    stream=SerialInput(self.eport.currentText().strip(),self.ebaud.value())
+                self.ep=EncoderParser(); self.last_millis=None; self.eh.clear(); self.ezero=None
+            else:
+                if (self.enc is not None and self.transport.currentText()=="Serial"
+                        and self.iport.currentText().strip().casefold()==self.eport.currentText().strip().casefold()):
+                    raise ValueError("Select different serial ports")
+                stream=SerialInput(self.iport.currentText().strip(),self.ibaud.value())
+                self.ip=WitParser(); self.ah.clear(); self.acc.clear(); self.gyro.clear(); self.azero=None
+            setattr(self,attr,stream)
+            self._clear_plots()
+            self.last_error[kind]=""
+            self._notice(f"{kind.title()} connected; waiting for valid data.")
+        except Exception as ex:
+            self.last_error[kind]=str(ex)
+            self._notice(f"{kind.title()} connection failed: {ex}")
+        self._enable_controls()
+
+    def _disconnect(self,kind,error=""):
+        attr="enc" if kind=="encoder" else "imu"
+        s=getattr(self,attr)
+        if s is not None:
+            try: s.close()
+            except Exception: pass
+        setattr(self,attr,None)
+        if kind=="encoder":
+            self.eh.clear(); self.ezero=None; self.last_millis=None
+        else:
+            self.ah.clear(); self.acc.clear(); self.gyro.clear(); self.azero=None
+        self._clear_plots()
+        if self.recording:
+            self._stop_log()
+        self.last_error[kind]=error
+        if error: self._notice(f"{kind.title()} disconnected: {error}")
+        self._enable_controls()
+
+    def _enable_controls(self,*_):
+        logging=self.recording is not None
+        serial=self.transport.currentText()=="Serial"
+        for w,visible in ((self.eport,serial),(self.ebaud,serial),(self.host,not serial),(self.tport,not serial)):
+            w.setVisible(visible)
+            self.eform.labelForField(w).setVisible(visible)
+        for w in (self.transport,self.ch,self.invert,self.ref,self.imap,self.apply_map,
+                  self.apply_geo,self.window,self.zero_both,self.ezero_btn,self.izero_btn,self.refresh,self.ebtn,self.ibtn,self.new_capture,self.load_btn):
+            w.setEnabled(not logging)
+        for fields in self.coord.values():
+            for w in fields: w.setEnabled(not logging)
+        self.transport.setEnabled(self.enc is None and not logging)
+        for w in (self.eport,self.ebaud): w.setEnabled(self.enc is None and serial and not logging)
+        for w in (self.host,self.tport): w.setEnabled(self.enc is None and not serial and not logging)
+        for w in (self.iport,self.ibaud): w.setEnabled(self.imu is None and not logging)
+        self.ebtn.setText("Disconnect encoder" if self.enc else "Connect encoder")
+        self.ibtn.setText("Disconnect IMU" if self.imu else "Connect IMU")
+        self.prec.setEnabled(self.enc is not None and not logging)
+        self.log_btn.setText("Stop recording" if logging else "Start recording")
+        selected=self._selected_session()
+        self.save_full.setEnabled(not logging and selected is not None and selected.stream_path.is_file())
+        self.save_snap.setEnabled(not logging and selected is not None and selected.snapshot_path.is_file())
+
+    def _configure_encoder(self):
+        try:
+            if self.enc is not None:
+                self.enc.configure_encoder()
+                self._notice("Requested precision 2 decimal places and 50 ms interval.")
+        except Exception as ex:
+            self._notice(f"Encoder configuration failed: {ex}")
+
+    def _poll(self):
+        if self.enc:
+            try:
+                for frame in self.ep.feed(self.enc.read()):
+                    t=time.monotonic()
+                    if self.last_millis is not None and (frame.millis-self.last_millis)%2**32 > 2**31:
+                        self.ezero=None; self.eh.clear(); self._clear_plots()
+                        if self.recording: self._stop_log()
+                        self._notice("Encoder timestamp reset detected; recording stopped; zero again.")
+                    self.last_millis=frame.millis
+                    self.eh.add(t,frame)
+            except Exception as ex:
+                self._disconnect("encoder",str(ex))
+        if self.imu:
+            try:
+                for frame in self.ip.feed(self.imu.read()):
+                    {"angle":self.ah,"accel":self.acc,"gyro":self.gyro}[frame.kind].add(time.monotonic(),frame.values)
+            except Exception as ex:
+                self._disconnect("imu",str(ex))
+
+    def _windows(self,now):
+        secs=self.window.value()
+        el,il=self.eh.latest(now),self.ah.latest(now)
+        if el and il and abs(el.time-il.time)<=SKEW_S:
+            end=min(el.time,il.time)
+            return self.eh.window(now,secs,end),self.ah.window(now,secs,end)
+        return self.eh.window(now,secs),self.ah.window(now,secs)
+
+    def _zero(self,enc,imu):
+        now=time.monotonic()
+        ew,aw=self._windows(now)
+        try:
+            ez,az=self.ezero,self.azero
+            if enc and imu:
+                el,il=self.eh.latest(now),self.ah.latest(now)
+                if not el or not il or abs(el.time-il.time)>SKEW_S:
+                    raise ValueError("Wait for synchronised fresh encoder and IMU readings")
+            if enc:
+                if not ew: raise ValueError("Wait for a full stationary encoder window")
+                ez,span=encoder_window(ew,self.ch.value())
+                if span>0.2: raise ValueError("Encoder moving (>0.2 mm variation)")
+            if imu:
+                if not aw: raise ValueError("Wait for a full stationary IMU window")
+                az,span=attitude_window(aw,self.mapping)
+                if span>0.05: raise ValueError("IMU moving (>0.05 deg variation)")
+            self.ezero,self.azero=ez,az
+            self._clear_plots()
+            self._notice("Software datum established. Hardware counters unchanged.")
+        except ValueError as ex:
+            self._notice(str(ex))
+
+    def _geometry_text(self):
+        return json.dumps(self.points, sort_keys=True, separators=(",",":")) if self.points else ""
+
+    def _row(self,now,averaged=False):
+        row={k:"" for k in FIELDS}
+        row.update(utc=utc(),case_id=self.case.text().strip(),reference=self.ref.currentText(),
+                   encoder_channel=self.ch.value(),encoder_sign=self._encoder_sign(),
+                   axis_map=self.map_text,geometry=self._geometry_text())
+        el,il=self.eh.latest(now),self.ah.latest(now)
+        ew,aw=self._windows(now)
+        sync=bool(el and il and abs(el.time-il.time)<=SKEW_S)
+        eraw=up=None
+        if el and (not averaged or ew):
+            eraw,span=encoder_window(ew,self.ch.value()) if averaged else (el.value.positions[self.ch.value()],None)
+            row.update(encoder_raw_mm=eraw,encoder_millis=el.value.millis,
+                encoder_host_s=el.time,encoder_span_mm=span if span is not None else "")
+            if self.ezero is not None:
+                row.update(encoder_zero_mm=self.ezero,
+                           encoder_height_mm=(eraw-self.ezero)*self._encoder_sign())
+        if il and (not averaged or aw):
+            up,span=attitude_window(aw,self.mapping) if averaged else (gravity_up(il.value,self.mapping),None)
+            r,p=tilt(up)
+            row.update(imu_host_s=il.time,imu_roll_raw_deg=il.value[0],imu_pitch_raw_deg=il.value[1],
+                       imu_yaw_raw_deg=il.value[2],roll_deg=r,pitch_deg=p,
+                       tilt_span_deg=span if span is not None else "")
+            if self.azero is not None:
+                zr,zp=tilt(self.azero)
+                row.update(zero_roll_deg=zr,zero_pitch_deg=zp,
+                           roll_delta_deg=circular_difference(r,zr),pitch_delta_deg=circular_difference(p,zp))
+        for h,names in ((self.acc,["accel_x_g","accel_y_g","accel_z_g"]),
+                        (self.gyro,["gyro_x_dps","gyro_y_dps","gyro_z_dps"])):
+            s=h.latest(now)
+            if s: row.update(zip(names,s.value))
+        if sync: row["skew_s"]=abs(el.time-il.time)
+        if (sync and self.points and up is not None and self.azero is not None
+                and row["encoder_height_mm"]!=""):
+            heights=predict(row["encoder_height_mm"],row["reference"],self.points,up,self.azero)
+            row.update({"height_"+p+"_mm":h for p,h in heights.items()})
+            row["min_sampled_lift_mm"]=min(heights.values())
+        if averaged:
+            row["window_s"]=self.window.value()
+            eok=row["encoder_span_mm"]!="" and row["encoder_span_mm"]<=0.2
+            aok=row["tilt_span_deg"]!="" and row["tilt_span_deg"]<=0.05
+            row["stable"]=bool(sync and eok and aok)
+        return row
+
+    def _status(self,kind,h,parser,now):
+        conn=self.enc if kind=="encoder" else self.imu
+        if conn is None: return "Disconnected" + (": "+self.last_error[kind] if self.last_error[kind] else "")
+        state="Receiving" if h.latest(now) else "No fresh data"
+        return f"{state} | {h.rate(now):.1f} frames/s | {parser.errors} decode errors"
+
+    def _tick(self):
+        self._poll()
+        now=time.monotonic()
+        row=self._row(now)
+        for label,kind,history,parser in ((self.es,"encoder",self.eh,self.ep),(self.istat,"imu",self.ah,self.ip)):
+            status=self._status(kind,history,parser,now)
+            label.setText(status); label.setToolTip(status)
+        raw=row["encoder_raw_mm"]
+        corrected=raw*self._encoder_sign() if raw!="" else ""
+        h=row["encoder_height_mm"] if self.ezero is not None else corrected
+        r=row["roll_delta_deg"] if self.azero is not None else row["roll_deg"]
+        p=row["pitch_delta_deg"] if self.azero is not None else row["pitch_deg"]
+        def signed(v,n=2): return "—" if v=="" or v is None else f"{v:+.{n}f}"
+        self.eraw.setText(signed(raw)); self.esigned.setText(signed(corrected))
+        self.eheight.setText(signed(h)); self.hlabel.setText("Lift (mm)" if self.ezero is not None else "Corrected (mm)")
+        self.datum_status.setText("Seated datum set" if self.ezero is not None else "Encoder not zeroed")
+        self.iraw.setText(" / ".join(signed(row[k],3) for k in ("imu_roll_raw_deg","imu_pitch_raw_deg","imu_yaw_raw_deg")))
+        self.itilt.setText(" / ".join(signed(row[k],3) for k in ("roll_deg","pitch_deg")))
+        self.roll_live.setText(signed(r,3)); self.pitch_live.setText(signed(p,3))
+        self.idelta.setText("Relative to datum" if self.azero is not None else "Mapped (not zeroed)")
+        for point,label in self.heights.items():
+            v=row["height_"+point+"_mm"]
+            measured=point==row["reference"]
+            if measured and v=="": v=row["encoder_height_mm"]
+            self.point_labels[point].setText(point+(" meas." if measured else " est."))
+            label.setText(signed(v))
+        self.minimum.setText(signed(row["min_sampled_lift_mm"]))
+        avg=self._row(now,True)
+        self.stability.setText("Stable (both sensors)" if avg["stable"] else "Waiting / moving")
+        if self.recording:
+            stamp=(row["encoder_host_s"],row["imu_host_s"])
+            # Include one blank row on loss of freshness; do not repeat stale samples.
+            if stamp!=self.last_log and (stamp!=("","") or self.last_log is not None):
+                self.last_log=stamp; row["kind"]="stream"
+                row["stable"]=avg["stable"]
+                try:
+                    self.recording.append(row)
+                except (OSError,ValueError) as ex:
+                    self._stop_log(); self._notice(f"CSV write failed: {ex}")
+            if self.recording:
+                elapsed=int(now-self.record_start)
+                self.rec_status.setText(f"Recording   {elapsed//60:02d}:{elapsed%60:02d}   {self.recording.samples:,} rows   {self.recording.snapshots:,} snapshots")
+                if self.tabs.currentIndex()==2 and self._selected_session() is self.recording:
+                    self.summary.setText(f"{self.recording.samples:,} stream rows    |    {self.recording.snapshots:,} snapshots    |    Recording: {elapsed} s")
+        if not self.freeze.isChecked() and now-self.last_plot>=.075:
+            self.last_plot=now
+            def val(x):return None if x=="" else x
+            estimates=[val(row["height_"+pt+"_mm"]) for pt in POINTS]
+            self.hplot.add(now,[val(h)]+estimates)
+            self.iplot.add(now,[val(r),val(p)])
+
+    def _restore_sessions(self):
+        if not self.recovery.is_dir(): return
+        try:
+            for folder in sorted(self.recovery.iterdir()):
+                if folder.is_dir() and ((folder/"full.csv").is_file() or (folder/"snapshots.csv").is_file()):
+                    rec=Recording(folder,FIELDS)
+                    try: rec.restore_stats()
+                    except (OSError,ValueError,csv.Error) as ex:
+                        self._notice(f"Could not read recovery session {folder.name}: {ex}")
+                    self.sessions.append(rec); self.session_select.addItem(folder.name)
+        except OSError as ex:
+            self._notice(f"Recovery folder unavailable: {ex}")
+        if self.sessions: self.session_select.setCurrentIndex(len(self.sessions)-1)
+
+    def _selected_session(self):
+        idx=self.session_select.currentIndex()
+        return self.sessions[idx] if 0<=idx<len(self.sessions) else None
+
+    def _create_session(self):
+        rec=Recording.create(self.recovery,FIELDS)
+        self.sessions.append(rec); self.current=rec
+        self.session_select.addItem(rec.directory.name)
+        self.session_select.setCurrentIndex(len(self.sessions)-1)
+        return rec
+
+    def _new_capture_file(self):
+        if self.recording: return
+        self.current=None
+        self._notice("Next snapshot starts a new session. Previous captures and references retained.")
+
+    def _append_capture(self,row):
+        rec=self.current or self._create_session()
+        rec.snapshot(row)
+        self.session_select.setCurrentIndex(self.sessions.index(rec))
+        self._review()
+        return True
+
+    def _review(self,*_):
+        rec=self._selected_session()
+        self.table.setRowCount(0)
+        if not rec:
+            self.summary.setText("No captures yet")
+        else:
+            duration="—"
+            if rec.first_utc and rec.last_utc:
+                try:
+                    seconds=(datetime.fromisoformat(rec.last_utc)-datetime.fromisoformat(rec.first_utc)).total_seconds()
+                    duration=f"{max(0,seconds):.1f} s"
+                except ValueError: pass
+            self.summary.setText(f"{rec.samples:,} stream rows    |    {rec.snapshots:,} snapshots    |    Sample duration: {duration}")
+            try:
+                rows=rec.read_snapshots()
+                for row in rows:
+                    def number(key):
+                        try:return f"{float(row.get(key,'')):+.2f}"
+                        except (ValueError,TypeError):return "—"
+                    lift=number("encoder_height_mm")
+                    if lift=="—":
+                        try: lift=f"{float(row['encoder_raw_mm'])*int(row['encoder_sign']):+.2f}"
+                        except (KeyError,ValueError,TypeError): pass
+                    roll=number("roll_delta_deg") if row.get("roll_delta_deg") not in ("",None) else number("roll_deg")
+                    pitch=number("pitch_delta_deg") if row.get("pitch_delta_deg") not in ("",None) else number("pitch_deg")
+                    values=[row.get("case_id",""),row.get("kind",""),row.get("reference",""),
+                            lift,roll,pitch,
+                            number("reference_prediction_mm"),number("validation_error_mm"),row.get("assessment","")]
+                    n=self.table.rowCount(); self.table.insertRow(n)
+                    for j,v in enumerate(values):self.table.setItem(n,j,Q.QTableWidgetItem(v or ""))
+            except (OSError,csv.Error) as ex:
+                self._notice(f"Snapshot review failed: {ex}")
+        self._enable_controls()
+
+    def _export(self,kind):
+        rec=self._selected_session()
+        if rec is None or self.recording: return
+        path,_=Q.QFileDialog.getSaveFileName(self,"Save "+kind+" CSV",rec.directory.name+"_"+kind+".csv","CSV (*.csv)")
+        if not path:return
+        if not Path(path).suffix:path+=".csv"
+        try:
+            rec.export(kind,path); self._notice(f"Saved {path} (recovery copy retained)")
+        except (OSError,ValueError) as ex:self._notice(f"Export failed: {ex}")
+
+    def _capture(self):
+        row=self._row(time.monotonic(),True)
+        role=self.role.currentIndex(); cid=row["case_id"]
+        if row["encoder_raw_mm"]=="" and row["roll_deg"]=="":
+            self._notice("No complete sensor averaging window."); return
+        try:
+            if role:
+                if not cid: raise ValueError("Enter a unique case ID for the same physical pose")
+                if not row["stable"] or row["min_sampled_lift_mm"]=="":
+                    raise ValueError("Reference/check needs both fresh, stable sensors, datums and geometry")
+                if role==1:
+                    if cid in self.baselines:
+                        raise ValueError("Reference already exists; use another case ID")
+                    row["kind"]="reference"
+                else:
+                    if cid not in self.baselines: raise ValueError("Capture or load the matching reference first")
+                    pred,err,assessment=comparison(self.baselines[cid],row)
+                    answer=Q.QMessageBox.question(self,"Independent check",
+                        "Confirm independently measured at another location, with the same payload, physical pose and seated datum. Similar inclination alone does not prove equal heave.",
+                        Q.QMessageBox.Yes|Q.QMessageBox.No,Q.QMessageBox.No)
+                    if answer!=Q.QMessageBox.Yes: return
+                    row.update(kind="check",reference_prediction_mm=pred,validation_error_mm=err,assessment=assessment)
+            else:
+                row["kind"]="reading"
+            if not self._append_capture(row): return
+            if role==1:
+                self.baselines[cid]=row.copy()
+                self.result.setText(f"Latest reference: {cid} recorded at {row['reference']}")
+            elif role==2:
+                self.result.setText(f"Latest check: {cid}: {assessment}; measured − predicted = {err:+.2f} mm")
+            self._notice(self.result.text() if role else f"Snapshot recorded: {self.current.directory.name}; export in Review & Save.")
+        except (OSError,ValueError,KeyError) as ex:
+            self._notice(f"Capture not saved: {ex}")
+
+    def _load_reference(self):
+        path,_=Q.QFileDialog.getOpenFileName(self,"Load reference CSV","","CSV (*.csv)")
+        if not path:return
+        try:
+            new={}
+            with open(path,newline="",encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    if row.get("kind")!="reference":continue
+                    cid=row["case_id"]
+                    if not cid or cid in new or cid in self.baselines:
+                        raise ValueError(f"Duplicate or empty reference ID: {cid}")
+                    if row["reference"] not in POINTS or row["stable"].lower() not in ("true","1"):
+                        raise ValueError("Invalid reference row")
+                    for k in ["height_"+p+"_mm" for p in POINTS]+["roll_deg","pitch_deg","zero_roll_deg","zero_pitch_deg"]:
+                        import math
+                        if not math.isfinite(float(row[k])): raise ValueError("Invalid reference value")
+                    new[cid]=row
+            if not new: raise ValueError("No reference rows found")
+            self.baselines.update(new)
+            self._notice(f"Loaded {len(new)} reference(s) from {path}")
+        except (OSError,ValueError,KeyError) as ex:
+            self._notice(f"Reference load failed: {ex}")
+
+    def _log_toggle(self):
+        if self.recording:
+            self._stop_log(); self._notice("Recording stopped. Export CSVs in Review & Save."); return
+        if not (self.eh.latest(time.monotonic()) or self.ah.latest(time.monotonic())):
+            self._notice("Connect at least one sensor and wait for fresh data."); return
+        try:
+            rec=self._create_session()
+            rec.start()
+            self.recording=rec
+            self.last_log=None
+            self.record_start=time.monotonic()
+            self._notice("Recording to recovery CSV. Plot freeze does not pause capture.")
+        except OSError as ex:
+            self._notice(f"Cannot start recording: {ex}")
+        self._enable_controls()
+
+    def _stop_log(self):
+        rec=self.recording
+        self.recording=None
+        if rec:
+            try: rec.stop()
+            except OSError as ex: self._notice(f"Log close failed: {ex}")
+            self.rec_status.setText(f"Stopped   {rec.samples:,} rows   {rec.snapshots:,} snapshots")
+        self._review()
+
+    def closeEvent(self,event):
+        self.timer.stop(); self._stop_log()
+        self._disconnect("encoder"); self._disconnect("imu")
+        event.accept()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config",type=Path,default=DEFAULT_CONFIG)
+    args=parser.parse_args()
+    app=Q.QApplication(sys.argv[:1])
+    w=Tester(args.config); w.show()
+    return app.exec_()
