@@ -153,6 +153,98 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(rows[-1]["encoder_raw_mm"],"")
             finally:w.close()
 
+    def test_live_arm_advisory_pressure_and_fault_record(self):
+        class Link:
+            def __init__(self,ip,root):
+                self.sent=[];self.closed=False
+            def poll(self,now):pass
+            def actual(self,now):return None
+            def send(self,words):self.sent.append(words)
+            def close(self):self.closed=True
+        with tempfile.TemporaryDirectory() as d:
+            w=Tester(Path(d)/"config.json",live=True,link_factory=Link);w.timer.stop()
+            try:
+                w.invert.setChecked(True)
+                now=time.monotonic()
+                for i in range(45):
+                    t=now-2.2+i*.05
+                    w.eh.add(t,EncoderFrame((0,0,0,0,0,0),i*50))
+                    w.ah.add(t,(0,0,0))
+                w._zero(True,True)
+                with patch.object(QMessageBox,"question",return_value=QMessageBox.Yes):
+                    w.pressure._arm()
+                self.assertTrue(w.pressure.armed,w.msg.text())
+                link=w.pressure.link
+                self.assertEqual(link.sent,[])
+                self.assertIsNotNone(w.recording)
+                self.assertFalse(w.invert.isEnabled())
+                for b in w.pressure.manual:b.setValue(100)
+                w.pressure._manual();w._tick()
+                self.assertTrue(link.sent)
+                self.assertTrue(all(x>0 for x in link.sent[-1]))
+                self.assertIn("unavailable",w.pressure.feedback.text())
+                before=link.sent[-1]
+                w.eh.clear();w.pressure.last_tx=0;w._tick()
+                self.assertEqual(w.pressure.controller.state,"fault")
+                self.assertEqual(link.sent[-1],before)
+                rec=w.recording
+                self.assertEqual(rec.steps,1)
+                rows=rec.read_steps()
+                self.assertEqual(rows[0]["kind"],"fault")
+                self.assertEqual(rows[0]["command_mbar_5"],str(before[5]))
+                self.assertEqual(rows[0]["read_mbar_5"],"")
+                with patch.object(QMessageBox,"warning",return_value=QMessageBox.Yes):
+                    self.assertTrue(w.pressure._disarm())
+                self.assertTrue(link.closed)
+                self.assertTrue(w.save_steps.isEnabled())
+                rec.export("steps",Path(d)/"steps.csv")
+                self.assertEqual(rec.steps_path.read_bytes(),(Path(d)/"steps.csv").read_bytes())
+            finally:
+                with patch.object(QMessageBox,"warning",return_value=QMessageBox.Yes):w.close()
+
+    def test_manual_level_csv_offset_and_difference(self):
+        from tools.platform_measurement_tester.pressure import Controller, Settings, Sample
+        class Link:
+            def __init__(self,ip,root):pass
+            def poll(self,now):pass
+            def actual(self,now):return None
+            def send(self,words):pass
+            def close(self):pass
+        with tempfile.TemporaryDirectory() as d:
+            w=Tester(Path(d)/"config.json",live=True,link_factory=Link);w.timer.stop()
+            def feed(pos):
+                w.eh.clear();w.ah.clear()
+                now=time.monotonic()
+                for i in range(45):
+                    t=now-2.2+i*.05
+                    w.eh.add(t,EncoderFrame((pos,0,0,0,0,0),i*50))
+                    w.ah.add(t,(0,0,0))
+            try:
+                feed(0);w._zero(True,True)
+                with patch.object(QMessageBox,"question",return_value=QMessageBox.Yes):w.pressure._arm()
+                self.assertTrue(w.pressure.armed)
+                c=w.pressure.controller
+                c.mode="level";c.level_index=3;c.targets=[20,80,140,190];c.end_height=205;c.contact_ceiling=200
+                c.action="trim";c.base=(3000,)*6;c.goal=(3050,2990,2980,3020,3010,3000)
+                c.sent=c.goal;w.pressure.sent=c.goal;c.transmit=True
+                c.before=Sample(189,.4,.6,True);c.level_start=time.monotonic()-12
+                feed(-190)
+                c._level_done(time.monotonic(),Sample(190,0,0,True),"preferred")
+                w.pressure.manual_top["FL"].setText("196")
+                w.pressure.manual_top["FR"].setText("197")
+                w.pressure.manual_top["RC"].setText("195.5")
+                w.pressure._record(False)
+                r=w.recording.read_steps()[-1]
+                self.assertEqual(r["kind"],"level")
+                self.assertEqual(float(r["manual_FL_contact_mm"]),190)
+                self.assertEqual(float(r["manual_FR_lift_mm"]),191)
+                self.assertEqual(float(r["manual_FR_minus_FL_mm"]),1)
+                self.assertEqual(float(r["manual_RC_minus_FL_mm"]),-.5)
+                self.assertEqual(r["manual_FL_reference_source"],"manual FL")
+                self.assertEqual(r["command_mbar_5"],r["initial_mbar_5"])
+            finally:
+                with patch.object(QMessageBox,"warning",return_value=QMessageBox.Yes):w.close()
+
     def test_old_sign_setting(self):
         with tempfile.TemporaryDirectory() as d:
             config=Path(d)/"config.json"

@@ -65,7 +65,7 @@ def geometry(rows):
 
 
 def predict(height, reference, points, up, zero_up):
-    """Lift from seated datum at known rigid-body points, not an absolute gap."""
+    """Lift from parked datum at known rigid-body points, not an absolute gap."""
     ref = points[reference]
     dg = [a-b for a,b in zip(unit(up),unit(zero_up))]
     return {p: height + sum(d*(x-y) for d,x,y in zip(dg, xyz, ref))

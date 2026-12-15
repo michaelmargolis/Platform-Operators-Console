@@ -1,4 +1,4 @@
-"""PyQt5 measurement-only tester. No Festo, motion, or runtime imports."""
+"""Platform measurement and optional ground-loading direct-pressure tester."""
 import argparse
 import csv
 from datetime import datetime, timezone
@@ -10,6 +10,10 @@ import time
 from PyQt5 import QtCore, QtGui, QtWidgets as Q
 from .plots import Plot
 from .recording import Recording
+from .pressure_ui import PressureTab, PRESSURE_FIELDS
+from .festo_link import FestoLink, OfflineTwinLink, TwinFestoLink, validate_twin_ip
+from .simulated_sensors import frames
+from .distance import DEFAULT_POINTS, level_span
 
 from . import __version__
 from .acquisition import SerialInput, TcpInput
@@ -29,7 +33,9 @@ FIELDS = [
     "window_s", "encoder_span_mm", "tilt_span_deg", "stable",
     "reference_prediction_mm", "validation_error_mm", "assessment",
 ]
+FIELDS += PRESSURE_FIELDS + ["measurement_source", "output_mode", "test_endpoint"]
 DEFAULT_CONFIG = Path.home() / ".platform_measurement_tester.json"
+DEFAULT_TWIN_CONFIG = Path.home() / ".platform_measurement_tester_twin.json"
 
 
 def utc():
@@ -41,10 +47,18 @@ def fmt(value, decimals=2):
 
 
 class Tester(Q.QWidget):
-    def __init__(self, config):
+    def __init__(self, config, live=False, link_factory=FestoLink, *, twin=False, twin_ip=None):
         super().__init__()
         self.config = Path(config)
-        self.setWindowTitle(f"Platform Measurement Tester {__version__} — measurement only")
+        if (live and twin) or (twin_ip is not None and not twin):
+            raise ValueError("Twin and live output are mutually exclusive")
+        self.twin = bool(twin)
+        self.twin_ip = validate_twin_ip(twin_ip) if twin_ip is not None else None
+        self.live=live or twin;self.link_factory=link_factory;self.pressure=None
+        if twin:
+            self.link_factory = TwinFestoLink if self.twin_ip else OfflineTwinLink
+        mode = ("TWIN — SIMULATED SENSORS" if twin else "LIVE pressure control" if live else "measurement only")
+        self.setWindowTitle(f"Platform Measurement Tester {__version__} — "+mode)
         self.resize(960, 850)
         self.enc = self.imu = None
         self.ep, self.ip = EncoderParser(), WitParser()
@@ -63,7 +77,13 @@ class Tester(Q.QWidget):
         self.last_log = None
         self.last_error = {"encoder": "", "imu": ""}
         self._build()
+        # User-provided distances; saved geometry, if present, overrides them.
+        for pt,coords in DEFAULT_POINTS.items():
+            for w,v in zip(self.coord[pt],coords):w.setText(f"{v:g}")
+        self._apply_geometry()
         self._load_config()
+        if self.twin:
+            self._setup_twin()
         self._restore_sessions()
         self._enable_controls()
         self.timer = QtCore.QTimer(self)
@@ -90,12 +110,18 @@ class Tester(Q.QWidget):
 
     def _build(self):
         outer=Q.QVBoxLayout(self)
+        if self.twin:
+            self.twin_banner=Q.QLabel("TWIN TEST — SIMULATED ENCODER / IMU — " +
+                ("EasyIP emulator: "+self.twin_ip if self.twin_ip else "OFFLINE, NO NETWORK OUTPUT"))
+            self.twin_banner.setStyleSheet("background:#fff0bf;color:#523b00;font-weight:bold;padding:6px;")
+            self.twin_banner.setWordWrap(True)
+            outer.addWidget(self.twin_banner)
         self.tabs=Q.QTabWidget(); outer.addWidget(self.tabs,1)
         setup=Q.QWidget(); capture=Q.QWidget(); review=Q.QWidget()
         self.tabs.addTab(setup,"Setup")
         self.tabs.addTab(capture,"Capture")
         self.tabs.addTab(review,"Review && Save")
-        self.tabs.currentChanged.connect(lambda _: self._review() if self.tabs.currentIndex()==2 else None)
+        self.tabs.currentChanged.connect(lambda _: self._review() if self.tabs.currentIndex()==3 else None)
         layout=Q.QVBoxLayout(setup)
         devices=Q.QHBoxLayout(); layout.addLayout(devices)
         eg,ig=Q.QGroupBox("Linear encoder (Teensy)"),Q.QGroupBox("Inclinometer (JY901)")
@@ -107,7 +133,7 @@ class Tester(Q.QWidget):
         self.host=Q.QLineEdit("192.168.1.126")
         self.tport=Q.QSpinBox(); self.tport.setRange(1,65535); self.tport.setValue(10016)
         self.ch=Q.QSpinBox(); self.ch.setRange(0,5)
-        self.invert=Q.QCheckBox("Invert encoder direction")
+        self.invert=Q.QCheckBox("Invert encoder direction"); self.invert.setChecked(self.live)
         self.invert.setToolTip("Check if the raw encoder count decreases when the platform rises. Raw CSV data stays unchanged.")
         self.iport=Q.QComboBox(); self.iport.setEditable(True)
         self.ibaud=Q.QSpinBox(); self.ibaud.setRange(1200,1000000); self.ibaud.setValue(115200)
@@ -131,7 +157,7 @@ class Tester(Q.QWidget):
         self.iraw=self._readout(31); i.addRow("Raw R / P / Y (deg)",self.iraw)
         self.itilt=self._readout(21); i.addRow("Mapped R / P (deg)",self.itilt)
         self.refresh=Q.QPushButton("Refresh serial ports"); self.refresh.clicked.connect(self._ports); i.addRow(self.refresh)
-        self._ports()
+        if not self.twin:self._ports()
 
         geo=Q.QGroupBox("Measurement coordinates (mm) — +X forward, +Y left, +Z up")
         gl=Q.QGridLayout(geo); layout.addWidget(geo)
@@ -156,7 +182,7 @@ class Tester(Q.QWidget):
 
         cl=Q.QVBoxLayout(capture)
         datum=Q.QHBoxLayout(); cl.addLayout(datum)
-        self.zero_both=Q.QPushButton("Zero both at seated datum"); self.zero_both.clicked.connect(lambda:self._zero(True,True))
+        self.zero_both=Q.QPushButton("Zero both at parked datum"); self.zero_both.clicked.connect(lambda:self._zero(True,True))
         self.ezero_btn=Q.QPushButton("Zero encoder"); self.ezero_btn.clicked.connect(lambda:self._zero(True,False))
         self.izero_btn=Q.QPushButton("Zero inclination"); self.izero_btn.clicked.connect(lambda:self._zero(False,True))
         for b in (self.zero_both,self.ezero_btn,self.izero_btn): datum.addWidget(b)
@@ -190,6 +216,10 @@ class Tester(Q.QWidget):
         self.hplot=Plot("Encoder position / lift","mm",[("Encoder","#3485dc"),("FL","#a45dcb"),("FR","#e39b36"),("RC","#269d76")])
         self.iplot=Plot("Mapped or relative inclination","deg",[("Roll","#d98924"),("Pitch","#229c76")])
         cl.addWidget(self.hplot,1); cl.addWidget(self.iplot,1)
+        self.pplot=Plot("Last commanded pressures","mbar",[(f"Valve {i}",color) for i,color in
+            enumerate(("#3485dc","#a45dcb","#e39b36","#269d76","#b53d52","#555555"))])
+        self.pplot.fixed=(0,6000);cl.addWidget(self.pplot,1);self.pplot.setVisible(self.live)
+
         for box in (self.span,self.hscale,self.iscale): box.currentIndexChanged.connect(self._plot_options)
         self.show_est.toggled.connect(self._plot_options)
         self._plot_options()
@@ -216,8 +246,9 @@ class Tester(Q.QWidget):
         buttons=Q.QHBoxLayout(); rv.addLayout(buttons)
         self.save_full=Q.QPushButton("Save full capture CSV"); self.save_full.clicked.connect(lambda:self._export("full"))
         self.save_snap=Q.QPushButton("Save snapshots CSV"); self.save_snap.clicked.connect(lambda:self._export("snapshots"))
+        self.save_steps=Q.QPushButton("Save pressure steps CSV"); self.save_steps.clicked.connect(lambda:self._export("steps"))
         self.load_btn=Q.QPushButton("Load reference CSV"); self.load_btn.clicked.connect(self._load_reference)
-        for b in (self.save_full,self.save_snap,self.load_btn): buttons.addWidget(b)
+        for b in (self.save_full,self.save_snap,self.save_steps,self.load_btn): buttons.addWidget(b)
         self.result=Q.QLabel("Checks compare against a saved reference at another location."); self.result.setWordWrap(True); rv.addWidget(self.result)
         self.table=Q.QTableWidget(0,9)
         self.table.setHorizontalHeaderLabels(["Case","Type","Point","Encoder mm","Roll °","Pitch °","Predicted mm","Error mm","Assessment"])
@@ -231,24 +262,44 @@ class Tester(Q.QWidget):
         self.es=self._fixed_status("Disconnected"); self.istat=self._fixed_status("Disconnected")
         health.addWidget(Q.QLabel("Encoder:")); health.addWidget(self.es,1)
         health.addWidget(Q.QLabel("IMU:")); health.addWidget(self.istat,1)
-        self.msg=self._fixed_status("Measurement only — no platform control."); outer.addWidget(self.msg)
+        self.msg=self._fixed_status("Twin test — disarmed" if self.twin else "Live mode — disarmed" if self.live else "Measurement only — no pressure output."); outer.addWidget(self.msg)
         self.ch.valueChanged.connect(self._reset_encoder_datum)
         self.invert.toggled.connect(self._reset_encoder_datum)
         self.ref.currentIndexChanged.connect(self._reset_encoder_datum)
         self.transport.currentIndexChanged.connect(self._enable_controls)
+        self.pressure=PressureTab(self,self.live,self.link_factory)
+        self.tabs.insertTab(2,self.pressure,"Pressure Control")
+        if self.live:
+            bar=Q.QHBoxLayout();outer.addLayout(bar)
+            self.live_status=self._fixed_status("Disarmed")
+            bar.addWidget(self.live_status,1)
+            self.show_pressure=Q.QPushButton("Pressure Control");self.show_pressure.clicked.connect(lambda:self.tabs.setCurrentIndex(2))
+            self.global_hold=Q.QPushButton("Hold");self.global_hold.clicked.connect(self.pressure._hold)
+            self.global_floor=Q.QPushButton("Return to parked position");self.global_floor.clicked.connect(self.pressure._floor)
+            for w in (self.show_pressure,self.global_hold,self.global_floor):bar.addWidget(w)
+            self._pressure_status()
+
+    def _pressure_status(self):
+        if not self.live or not hasattr(self,"live_status"):return
+        p=self.pressure
+        status=p.status.text()
+        self.live_status.setText(status);self.live_status.setToolTip(status)
+        self.live_status.setStyleSheet("font-weight:bold;color:#ad1e1e" if p.armed or p.latched else "")
+        self.global_hold.setEnabled(p.hold_btn.isEnabled())
+        self.global_floor.setEnabled(p.floor_btn.isEnabled())
 
     def _encoder_sign(self):
         return -1 if self.invert.isChecked() else 1
 
     def _clear_plots(self):
-        self.hplot.clear(); self.iplot.clear()
+        self.hplot.clear(); self.iplot.clear(); self.pplot.clear()
 
     def _plot_options(self,*_):
-        self.hplot.span=self.iplot.span=int(self.span.currentText())
+        self.hplot.span=self.iplot.span=self.pplot.span=int(self.span.currentText())
         self.hplot.fixed=[None,(0,200),(-5,30),(-1,1)][self.hscale.currentIndex()]
         self.iplot.fixed=[None,(-.1,.1),(-.5,.5),(-2,2),(-10,10)][self.iscale.currentIndex()]
         self.hplot.enabled=[True]+[self.show_est.isChecked() and p!=self.ref.currentText() for p in POINTS]
-        self.hplot.update(); self.iplot.update()
+        self.hplot.update(); self.iplot.update(); self.pplot.update()
 
     def _ports(self):
         try:
@@ -267,7 +318,7 @@ class Tester(Q.QWidget):
     def _reset_encoder_datum(self,*_):
         self.ezero=None
         self.eh.clear(); self._clear_plots(); self._plot_options()
-        self._notice("Encoder zero cleared; establish seated datum at the selected point.")
+        self._notice("Encoder zero cleared; establish parked datum at the selected point.")
 
     def _apply_mapping(self):
         try:
@@ -292,11 +343,13 @@ class Tester(Q.QWidget):
         return True
 
     def _settings(self):
-        return {"transport":self.transport.currentText(), "encoder_port":self.eport.currentText(),
+        return {"settings_mode":"twin" if self.twin else "physical",
+                "transport":self.transport.currentText(), "encoder_port":self.eport.currentText(),
                 "encoder_baud":self.ebaud.value(), "host":self.host.text(), "tcp_port":self.tport.value(),
                 "channel":self.ch.value(), "sign":str(self._encoder_sign()), "invert":self.invert.isChecked(), "imu_port":self.iport.currentText(),
                 "imu_baud":self.ibaud.value(), "axis_mapping":self.map_text,
-                "geometry":self.points, "reference":self.ref.currentText(),"window_s":self.window.value()}
+                "geometry":self.points, "reference":self.ref.currentText(),"window_s":self.window.value(),
+                "pressure":self.pressure.get_config()}
 
     def _save_config(self):
         try:
@@ -311,6 +364,8 @@ class Tester(Q.QWidget):
             return
         try:
             d=json.loads(self.config.read_text(encoding="utf-8"))
+            if not self.twin and d.get("settings_mode")=="twin":
+                raise ValueError("Twin settings cannot be loaded for physical operation")
             for w,k in ((self.transport,"transport"),(self.ref,"reference")):
                 if k in d: w.setCurrentText(str(d[k]))
             for w,k in ((self.eport,"encoder_port"),(self.iport,"imu_port")):
@@ -318,7 +373,7 @@ class Tester(Q.QWidget):
             for w,k in ((self.ebaud,"encoder_baud"),(self.ibaud,"imu_baud"),(self.tport,"tcp_port"),
                         (self.ch,"channel"),(self.window,"window_s")):
                 if k in d: w.setValue(d[k])
-            self.invert.setChecked(bool(d.get("invert",str(d.get("sign","+1"))=="-1")))
+            self.invert.setChecked(bool(d.get("invert",str(d.get("sign","-1" if self.live else "+1"))=="-1")))
             if "host" in d: self.host.setText(str(d["host"]))
             if "axis_mapping" in d:
                 self.imap.setText(str(d["axis_mapping"]))
@@ -328,11 +383,41 @@ class Tester(Q.QWidget):
                 for p,coords in g.items():
                     for w,val in zip(self.coord[p],coords): w.setText(str(val))
                 self._apply_geometry()
+            self.pressure.load_config(d.get("pressure"))
             self._notice("Settings loaded (datums intentionally not restored).")
         except (OSError,ValueError,TypeError,KeyError) as ex:
             self._notice(f"Settings not fully loaded: {ex}")
 
+    def _setup_twin(self):
+        # Keep simulated axes and reference consistent with the test plant.
+        self.ref.setCurrentText("FL")
+        self.invert.setChecked(True)
+        self.imap.setText("X,Y,Z")
+        self._apply_mapping()
+        self.pressure.ip.setText(self.twin_ip or "offline")
+        if not self.config.exists():
+            self.window.setValue(.5)
+            for k,v in {"step":250,"cycles":1,"dwell":1,"timeout":10,"slew":6000}.items():
+                self.pressure.inputs[k].setValue(v)
+        # Parked simulation starts with known zero datums and full history.
+        self.ezero=0.
+        self.azero=gravity_up((0.,0.,0.),self.mapping)
+        now=time.monotonic()
+        for i in range(0,int(self.window.value()*20)+3):
+            self._simulated_sample(now - (int(self.window.value()*20)+2-i)*.05)
+        self._notice("Simulated parked datums ready. No physical sensors connected.")
+
+    def _simulated_sample(self,now):
+        enc, angle, accel, gyro = frames(self.pressure.sent, now, self.ch.value())
+        self.eh.add(now,enc)
+        self.ah.add(now,angle)
+        self.acc.add(now,accel)
+        self.gyro.add(now,gyro)
+        self.last_millis=enc.millis
+
     def _connect(self,kind):
+        if self.twin:
+            return
         attr="enc" if kind=="encoder" else "imu"
         if getattr(self,attr) is not None:
             self._disconnect(kind)
@@ -374,7 +459,7 @@ class Tester(Q.QWidget):
         else:
             self.ah.clear(); self.acc.clear(); self.gyro.clear(); self.azero=None
         self._clear_plots()
-        if self.recording:
+        if self.recording and not (self.pressure and self.pressure.armed):
             self._stop_log()
         self.last_error[kind]=error
         if error: self._notice(f"{kind.title()} disconnected: {error}")
@@ -382,26 +467,37 @@ class Tester(Q.QWidget):
 
     def _enable_controls(self,*_):
         logging=self.recording is not None
+        armed=bool(self.pressure and self.pressure.armed)
+        locked=logging or armed
         serial=self.transport.currentText()=="Serial"
         for w,visible in ((self.eport,serial),(self.ebaud,serial),(self.host,not serial),(self.tport,not serial)):
             w.setVisible(visible)
             self.eform.labelForField(w).setVisible(visible)
         for w in (self.transport,self.ch,self.invert,self.ref,self.imap,self.apply_map,
                   self.apply_geo,self.window,self.zero_both,self.ezero_btn,self.izero_btn,self.refresh,self.ebtn,self.ibtn,self.new_capture,self.load_btn):
-            w.setEnabled(not logging)
+            w.setEnabled(not locked)
         for fields in self.coord.values():
-            for w in fields: w.setEnabled(not logging)
-        self.transport.setEnabled(self.enc is None and not logging)
-        for w in (self.eport,self.ebaud): w.setEnabled(self.enc is None and serial and not logging)
-        for w in (self.host,self.tport): w.setEnabled(self.enc is None and not serial and not logging)
-        for w in (self.iport,self.ibaud): w.setEnabled(self.imu is None and not logging)
+            for w in fields: w.setEnabled(not locked)
+        self.transport.setEnabled(self.enc is None and not locked)
+        for w in (self.eport,self.ebaud): w.setEnabled(self.enc is None and serial and not locked)
+        for w in (self.host,self.tport): w.setEnabled(self.enc is None and not serial and not locked)
+        for w in (self.iport,self.ibaud): w.setEnabled(self.imu is None and not locked)
         self.ebtn.setText("Disconnect encoder" if self.enc else "Connect encoder")
         self.ibtn.setText("Disconnect IMU" if self.imu else "Connect IMU")
-        self.prec.setEnabled(self.enc is not None and not logging)
-        self.log_btn.setText("Stop recording" if logging else "Start recording")
+        self.prec.setEnabled(self.enc is not None and not locked)
+        if self.twin:
+            for w in (self.transport,self.eport,self.ebaud,self.host,self.tport,self.ch,
+                      self.invert,self.ref,self.imap,self.apply_map,self.refresh,self.ebtn,
+                      self.ibtn,self.iport,self.ibaud,self.prec):
+                w.setEnabled(False)
+            self.ebtn.setText("Simulated encoder"); self.ibtn.setText("Simulated IMU")
+        self.log_btn.setText("Recording automatically" if armed else "Stop recording" if logging else "Start recording")
+        self.log_btn.setEnabled(not armed)
+        self.tabs.setTabEnabled(3,not armed)
         selected=self._selected_session()
-        self.save_full.setEnabled(not logging and selected is not None and selected.stream_path.is_file())
-        self.save_snap.setEnabled(not logging and selected is not None and selected.snapshot_path.is_file())
+        self.save_full.setEnabled(not locked and selected is not None and selected.stream_path.is_file())
+        self.save_snap.setEnabled(not locked and selected is not None and selected.snapshot_path.is_file())
+        self.save_steps.setEnabled(not locked and selected is not None and selected.steps_path.is_file())
 
     def _configure_encoder(self):
         try:
@@ -412,13 +508,16 @@ class Tester(Q.QWidget):
             self._notice(f"Encoder configuration failed: {ex}")
 
     def _poll(self):
+        if self.twin:
+            self._simulated_sample(time.monotonic())
+            return
         if self.enc:
             try:
                 for frame in self.ep.feed(self.enc.read()):
                     t=time.monotonic()
                     if self.last_millis is not None and (frame.millis-self.last_millis)%2**32 > 2**31:
                         self.ezero=None; self.eh.clear(); self._clear_plots()
-                        if self.recording: self._stop_log()
+                        if self.recording and not self.pressure.armed: self._stop_log()
                         self._notice("Encoder timestamp reset detected; recording stopped; zero again.")
                     self.last_millis=frame.millis
                     self.eh.add(t,frame)
@@ -468,6 +567,9 @@ class Tester(Q.QWidget):
     def _row(self,now,averaged=False):
         row={k:"" for k in FIELDS}
         row.update(utc=utc(),case_id=self.case.text().strip(),reference=self.ref.currentText(),
+                   measurement_source="simulated" if self.twin else "physical",
+                   output_mode=("twin_easyip" if self.twin_ip else "twin_offline") if self.twin else ("live" if self.live else "measurement_only"),
+                   test_endpoint=(self.twin_ip or "offline") if self.twin else (self.pressure.ip.text() if self.live else ""),
                    encoder_channel=self.ch.value(),encoder_sign=self._encoder_sign(),
                    axis_map=self.map_text,geometry=self._geometry_text())
         el,il=self.eh.latest(now),self.ah.latest(now)
@@ -509,6 +611,8 @@ class Tester(Q.QWidget):
         return row
 
     def _status(self,kind,h,parser,now):
+        if self.twin:
+            return "SIMULATED | " + ("fresh" if h.latest(now) else "stale")
         conn=self.enc if kind=="encoder" else self.imu
         if conn is None: return "Disconnected" + (": "+self.last_error[kind] if self.last_error[kind] else "")
         state="Receiving" if h.latest(now) else "No fresh data"
@@ -529,7 +633,7 @@ class Tester(Q.QWidget):
         def signed(v,n=2): return "—" if v=="" or v is None else f"{v:+.{n}f}"
         self.eraw.setText(signed(raw)); self.esigned.setText(signed(corrected))
         self.eheight.setText(signed(h)); self.hlabel.setText("Lift (mm)" if self.ezero is not None else "Corrected (mm)")
-        self.datum_status.setText("Seated datum set" if self.ezero is not None else "Encoder not zeroed")
+        self.datum_status.setText("Parked datum set" if self.ezero is not None else "Encoder not zeroed")
         self.iraw.setText(" / ".join(signed(row[k],3) for k in ("imu_roll_raw_deg","imu_pitch_raw_deg","imu_yaw_raw_deg")))
         self.itilt.setText(" / ".join(signed(row[k],3) for k in ("roll_deg","pitch_deg")))
         self.roll_live.setText(signed(r,3)); self.pitch_live.setText(signed(p,3))
@@ -543,20 +647,33 @@ class Tester(Q.QWidget):
         self.minimum.setText(signed(row["min_sampled_lift_mm"]))
         avg=self._row(now,True)
         self.stability.setText("Stable (both sensors)" if avg["stable"] else "Waiting / moving")
+        row.update(self.pressure.meta(now))
+        if self.pressure.armed:
+            c=self.pressure.controller
+            if self.points is not None and r!="" and p!="":
+                row["estimated_level_span_mm"]=level_span(r,p,self.points,c.cfg.target_roll,c.cfg.target_pitch)
+            else:row["estimated_level_span_mm"]=""
+            if c.mode=="distance":
+                target=row["pressure_target_height_mm"]
+                row["distance_height_error_mm"]=row["encoder_height_mm"]-target if row["encoder_height_mm"]!="" and target!="" else ""
+            lift=row.get("encoder_height_mm","")
+            row["encoder_contact_status"]="unknown / stale" if lift=="" else "near limit / unverified" if lift>=self.pressure.controller.contact_ceiling else "within configured range"
         if self.recording:
             stamp=(row["encoder_host_s"],row["imu_host_s"])
             # Include one blank row on loss of freshness; do not repeat stale samples.
             if stamp!=self.last_log and (stamp!=("","") or self.last_log is not None):
                 self.last_log=stamp; row["kind"]="stream"
                 row["stable"]=avg["stable"]
+                row["window_s"]=avg["window_s"];row["encoder_span_mm"]=avg["encoder_span_mm"];row["tilt_span_deg"]=avg["tilt_span_deg"]
                 try:
                     self.recording.append(row)
                 except (OSError,ValueError) as ex:
+                    self.pressure.storage_fault(ex)
                     self._stop_log(); self._notice(f"CSV write failed: {ex}")
             if self.recording:
                 elapsed=int(now-self.record_start)
                 self.rec_status.setText(f"Recording   {elapsed//60:02d}:{elapsed%60:02d}   {self.recording.samples:,} rows   {self.recording.snapshots:,} snapshots")
-                if self.tabs.currentIndex()==2 and self._selected_session() is self.recording:
+                if self.tabs.currentIndex()==3 and self._selected_session() is self.recording:
                     self.summary.setText(f"{self.recording.samples:,} stream rows    |    {self.recording.snapshots:,} snapshots    |    Recording: {elapsed} s")
         if not self.freeze.isChecked() and now-self.last_plot>=.075:
             self.last_plot=now
@@ -564,12 +681,15 @@ class Tester(Q.QWidget):
             estimates=[val(row["height_"+pt+"_mm"]) for pt in POINTS]
             self.hplot.add(now,[val(h)]+estimates)
             self.iplot.add(now,[val(r),val(p)])
+            self.pplot.add(now,[row[f"command_mbar_{i}"] if row.get(f"command_mbar_{i}","")!="" else None for i in range(6)])
+        self.pressure.tick(now,row,avg)
+        self._pressure_status()
 
     def _restore_sessions(self):
         if not self.recovery.is_dir(): return
         try:
             for folder in sorted(self.recovery.iterdir()):
-                if folder.is_dir() and ((folder/"full.csv").is_file() or (folder/"snapshots.csv").is_file()):
+                if folder.is_dir() and ((folder/"full.csv").is_file() or (folder/"snapshots.csv").is_file() or (folder/"pressure_steps.csv").is_file()):
                     rec=Recording(folder,FIELDS)
                     try: rec.restore_stats()
                     except (OSError,ValueError,csv.Error) as ex:
@@ -614,9 +734,9 @@ class Tester(Q.QWidget):
                     seconds=(datetime.fromisoformat(rec.last_utc)-datetime.fromisoformat(rec.first_utc)).total_seconds()
                     duration=f"{max(0,seconds):.1f} s"
                 except ValueError: pass
-            self.summary.setText(f"{rec.samples:,} stream rows    |    {rec.snapshots:,} snapshots    |    Sample duration: {duration}")
+            self.summary.setText(f"{rec.samples:,} stream rows | {rec.snapshots:,} snapshots | {rec.steps:,} pressure events | Duration: {duration}")
             try:
-                rows=rec.read_snapshots()
+                rows=rec.read_snapshots()+rec.read_steps()
                 for row in rows:
                     def number(key):
                         try:return f"{float(row.get(key,'')):+.2f}"
@@ -629,7 +749,7 @@ class Tester(Q.QWidget):
                     pitch=number("pitch_delta_deg") if row.get("pitch_delta_deg") not in ("",None) else number("pitch_deg")
                     values=[row.get("case_id",""),row.get("kind",""),row.get("reference",""),
                             lift,roll,pitch,
-                            number("reference_prediction_mm"),number("validation_error_mm"),row.get("assessment","")]
+                            number("reference_prediction_mm"),number("validation_error_mm"),row.get("assessment","") or row.get("pressure_status","")]
                     n=self.table.rowCount(); self.table.insertRow(n)
                     for j,v in enumerate(values):self.table.setItem(n,j,Q.QTableWidgetItem(v or ""))
             except (OSError,csv.Error) as ex:
@@ -638,7 +758,7 @@ class Tester(Q.QWidget):
 
     def _export(self,kind):
         rec=self._selected_session()
-        if rec is None or self.recording: return
+        if rec is None or self.recording or self.pressure.armed: return
         path,_=Q.QFileDialog.getSaveFileName(self,"Save "+kind+" CSV",rec.directory.name+"_"+kind+".csv","CSV (*.csv)")
         if not path:return
         if not Path(path).suffix:path+=".csv"
@@ -647,7 +767,8 @@ class Tester(Q.QWidget):
         except (OSError,ValueError) as ex:self._notice(f"Export failed: {ex}")
 
     def _capture(self):
-        row=self._row(time.monotonic(),True)
+        now=time.monotonic()
+        row=self._row(now,True);row.update(self.pressure.meta(now))
         role=self.role.currentIndex(); cid=row["case_id"]
         if row["encoder_raw_mm"]=="" and row["roll_deg"]=="":
             self._notice("No complete sensor averaging window."); return
@@ -664,7 +785,7 @@ class Tester(Q.QWidget):
                     if cid not in self.baselines: raise ValueError("Capture or load the matching reference first")
                     pred,err,assessment=comparison(self.baselines[cid],row)
                     answer=Q.QMessageBox.question(self,"Independent check",
-                        "Confirm independently measured at another location, with the same payload, physical pose and seated datum. Similar inclination alone does not prove equal heave.",
+                        "Confirm independently measured at another location, with the same payload, physical pose and parked datum. Similar inclination alone does not prove equal heave.",
                         Q.QMessageBox.Yes|Q.QMessageBox.No,Q.QMessageBox.No)
                     if answer!=Q.QMessageBox.Yes: return
                     row.update(kind="check",reference_prediction_mm=pred,validation_error_mm=err,assessment=assessment)
@@ -688,6 +809,8 @@ class Tester(Q.QWidget):
             with open(path,newline="",encoding="utf-8-sig") as f:
                 for row in csv.DictReader(f):
                     if row.get("kind")!="reference":continue
+                    if (row.get("measurement_source")=="simulated") != self.twin:
+                        raise ValueError("Simulated and physical references cannot be mixed")
                     cid=row["case_id"]
                     if not cid or cid in new or cid in self.baselines:
                         raise ValueError(f"Duplicate or empty reference ID: {cid}")
@@ -704,6 +827,7 @@ class Tester(Q.QWidget):
             self._notice(f"Reference load failed: {ex}")
 
     def _log_toggle(self):
+        if self.pressure and self.pressure.armed:return
         if self.recording:
             self._stop_log(); self._notice("Recording stopped. Export CSVs in Review & Save."); return
         if not (self.eh.latest(time.monotonic()) or self.ah.latest(time.monotonic())):
@@ -729,6 +853,8 @@ class Tester(Q.QWidget):
         self._review()
 
     def closeEvent(self,event):
+        if self.pressure and not self.pressure._disarm(closing=True):
+            event.ignore();return
         self.timer.stop(); self._stop_log()
         self._disconnect("encoder"); self._disconnect("imu")
         event.accept()
@@ -736,8 +862,21 @@ class Tester(Q.QWidget):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config",type=Path,default=DEFAULT_CONFIG)
+    parser.add_argument("--config",type=Path,help="Settings path (twin uses a separate _twin file)")
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--live",action="store_true",help="Enable ground-loading direct pressure output (explicit arm still required)")
+    mode.add_argument("--twin",action="store_true",help="Simulate encoder/IMU; exercise pressure workflows without hardware")
+    parser.add_argument("--twin-ip",help="Explicit EasyIP emulator IPv4 address; without this --twin is offline")
     args=parser.parse_args()
+    if args.twin_ip is not None:
+        if not args.twin:parser.error("--twin-ip requires --twin")
+        try:args.twin_ip=validate_twin_ip(args.twin_ip)
+        except ValueError as ex:parser.error(str(ex))
+    config=args.config or (DEFAULT_TWIN_CONFIG if args.twin else DEFAULT_CONFIG)
+    if args.twin and args.config is not None:
+        config=config.with_name(config.stem+"_twin"+config.suffix)
     app=Q.QApplication(sys.argv[:1])
-    w=Tester(args.config); w.show()
+    w=Tester(config,live=args.live,twin=args.twin,twin_ip=args.twin_ip)
+    if args.twin:w.tabs.setCurrentIndex(2)
+    w.show()
     return app.exec_()

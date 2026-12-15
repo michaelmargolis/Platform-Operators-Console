@@ -1,2 +1,2 @@
-"""Measurement-only instrumentation; no platform command interface."""
-__version__ = "2.0.0"
+"""Platform measurement and direct-pressure engineering tester."""
+__version__ = "5.0.0"

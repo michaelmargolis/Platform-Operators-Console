@@ -14,8 +14,9 @@ class Recording:
         self.fields = fields
         self.stream_path = self.directory / "full.csv"
         self.snapshot_path = self.directory / "snapshots.csv"
+        self.steps_path = self.directory / "pressure_steps.csv"
         self.stream = self.writer = None
-        self.samples = self.snapshots = 0
+        self.samples = self.snapshots = self.steps = 0
         self.first_utc = self.last_utc = ""
         self.exported = set()
 
@@ -55,6 +56,19 @@ class Recording:
         self.exported.discard("snapshots")
         self.snapshots += 1
 
+    def step(self, row):
+        with self.steps_path.open("a", newline="", encoding="utf-8") as f:
+            writer=csv.DictWriter(f,self.fields)
+            if f.tell()==0:writer.writeheader()
+            writer.writerow(row);f.flush()
+        self.exported.discard("steps")
+        self.steps+=1
+
+    def read_steps(self):
+        if not self.steps_path.exists():return []
+        with self.steps_path.open(newline="",encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
     def stop(self):
         try:
             if self.stream:
@@ -76,11 +90,12 @@ class Recording:
                     self.first_utc = self.first_utc or row.get("utc", "")
                     self.last_utc = row.get("utc", "")
         self.snapshots = len(self.read_snapshots())
+        self.steps = len(self.read_steps())
 
     def export(self, kind, target):
         if self.stream:
             raise ValueError("Stop recording before exporting")
-        source = {"full": self.stream_path, "snapshots": self.snapshot_path}[kind]
+        source = {"full": self.stream_path, "snapshots": self.snapshot_path, "steps":self.steps_path}[kind]
         target = Path(target).resolve()
         if not source.is_file():
             raise ValueError("No data of this type")
