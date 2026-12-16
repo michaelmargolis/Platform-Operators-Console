@@ -4,6 +4,7 @@ Only the ground-loading platform's verified valve order is supported.
 Samples are parked-datum lift and verified-reference inclination, not pose.
 """
 from dataclasses import dataclass
+from collections import deque
 import math
 from .distance import DEFAULT_POINTS, level_span, target_heights, calibration_seed, pressure_slope
 
@@ -11,6 +12,18 @@ N = 6
 ZERO = (0,) * N
 FL = 5
 MAX_MBAR = 6000
+MAX_HIGHEST_BACKOFFS = 12
+# Travel/approach separation: these are braking bands, not physical limits.
+TRAVEL_PRESSURE_BAND = 300  # mbar remaining to a calibrated target
+TRAVEL_HEIGHT_BAND = 15  # mm remaining to a calibrated target
+PARK_SLOW_HEIGHT = 30  # mm
+SCOUT_PLATEAU_WINDOW = 1.25  # seconds, longer than sensor freshness allowance
+SCOUT_PLATEAU_PRESSURE = 50  # mbar minimum actual change during plateau window
+SCOUT_PEAK_OBSERVE = 1.5  # seconds at held peak, not full settling
+SCOUT_RECONTACT_DROP = 1.0  # mm below observed peak
+SCOUT_RECONTACT_CONFIRM = .25  # seconds of continued lower readings
+SCOUT_DESCENT_LIMIT = 2000  # mbar maximum blind downward search
+SCOUT_TOP_SLOW_BAND = 30  # mm below expected encoder end
 # Balanced perturbation patterns, FL held fixed. Actual response/sign is
 # identified from settled measurements; no assumption of decoupled axes.
 ROLL = (-2/3, -2/3, -2/3, 1, 1, 0)
@@ -41,6 +54,10 @@ class Settings:
     plate: float = 6
     seated_contact: float = 0
     slew: float = 300
+    discovery_slew: float = 100
+    travel_slew: float = 900
+    distance_start: float = 10
+    distance_end: float = 0  # automatic
     distance_low_step: float = 5
     distance_mid_step: float = 10
     distance_high_step: float = 10
@@ -60,8 +77,11 @@ class Settings:
                 0 < self.correction <= self.trim_limit and
                 self.preferred_time > 0 and self.relaxed_time > 0 and
                 .2 < self.tilt_limit <= 10 and self.payload >= 0 and
-                self.plate >= 0 and self.seated_contact >= 0 and 0 < self.slew <= 6000):
+                self.plate >= 0 and self.seated_contact >= 0 and 0 < self.slew <= 6000 and
+                20 <= self.discovery_slew <= 6000 and 50 <= self.travel_slew <= 6000):
             raise ValueError("Invalid pressure, travel, trim or timing settings")
+        if not (10<=self.distance_start<=350 and (self.distance_end==0 or self.distance_start<=self.distance_end<=350)):
+            raise ValueError("Invalid distance start/end")
         if not (all(1 <= x <= 50 for x in (self.distance_low_step,self.distance_mid_step,self.distance_high_step))
                 and .2 <= self.distance_height_tol <= 2
                 and .5 <= self.distance_level_tol <= 3
@@ -128,9 +148,10 @@ class Controller:
         settings.validate()
         self.cfg=settings
         self.points=dict(points if points is not None else DEFAULT_POINTS)
+        self.seed_points=[]
         self.calibration=[]
         self.run_id=0
-        self.calibration_run=0
+        self.calibration_run=0; self.calibration_source=""
         self.calibration_scout=[]
         self.calibration_ceiling=None
         self.calibration_end=None
@@ -177,8 +198,22 @@ class Controller:
         self.sweep_ps=[]
         self.sweep_index=0
         self.qualified=[]
-        self.last_level_pressure=0
+        self.level_offsets=ZERO
+        self.scout_phase=""
+        self.scout_onset=None
+        self.scout_trace=deque()
+        self.scout_peak_sample=None
+        self.scout_peak_p=0
+        self.scout_stop_pressure=0
+        self.scout_stop_reason=""
+        self.scout_plateau_seen=False
+        self.scout_recontact_since=None
+        self.scout_recontact=None
+        self.approach_previous=None
+        self.high_backoffs=0
+        self.last_level_height=None
         self.sweep_limit=False
+        self.range_result=None
 
     def _request(self, words, action, now):
         if len(words)!=N or any(not 0<=v<=self.cfg.ceiling for v in words):
@@ -198,14 +233,50 @@ class Controller:
         words=tuple(int(round(self.nominal*x)) for x in self.cfg.ratios) if action=="sweep" else (self.nominal,)*N
         self._request(words,action,now)
 
+    def _pressure_bounds(self):
+        return max(0,-min(self.level_offsets)), min(self.cfg.ceiling,self.cfg.ceiling-max(self.level_offsets))
+
+    def _level_pressure(self,p,action,now):
+        lo,hi=self._pressure_bounds()
+        self.nominal=max(lo,min(hi,int(round(p))))
+        self._request(tuple(self.nominal+d for d in self.level_offsets),action,now)
+
+    @property
+    def command_slew(self):
+        """Separate long travel from the existing bounded fine corrections."""
+        fine=self.cfg.slew
+        discovery=min(fine,self.cfg.discovery_slew)
+        travel=max(fine,self.cfg.travel_slew)
+        s=self.last_sample
+        # No high-rate travel when measurements are unavailable or suspect.
+        valid=(s is not None and s.height>=0 and
+               max(abs(s.roll-self.cfg.target_roll),abs(s.pitch-self.cfg.target_pitch))<=self.cfg.tilt_limit and
+               s.height<=self.cfg.approx_end+self.cfg.end_band)
+        if self.action in ("scout_ramp","scout_peak","scout_descent"):
+            if (self.state=="waiting" and valid and self.action=="scout_ramp" and
+                    self.scout_phase=="high" and
+                    max(30.,self.cfg.low)<=s.height<self.cfg.approx_end-max(SCOUT_TOP_SLOW_BAND,self.cfg.end_band)):
+                return travel
+            return discovery
+        if self.state=="waiting" and valid:
+            if self.action in ("return","distance_return","range_return","scout_return"):
+                if s.height>PARK_SLOW_HEIGHT and min(self.sent)>TRAVEL_PRESSURE_BAND:
+                    return travel
+            if self.action in ("level_travel","high_seek") and 0<=self.level_index<len(self.targets):
+                remaining=max(abs(b-a) for a,b in zip(self.sent,self.goal))
+                if remaining>TRAVEL_PRESSURE_BAND and abs(self.targets[self.level_index]-s.height)>TRAVEL_HEIGHT_BAND:
+                    return travel
+        return fine
+
     def _event(self, kind, sample, status, now, **extra):
         self.events.append(dict(kind=kind, sample=sample, status=status, now=now,
                                 mode=self.mode, action=self.action, cycle=self.cycle,
                                 test_run=self.run_id, calibration_run=self.calibration_run if self.mode=="distance" else "",
+                                calibration_source=self.calibration_source if self.mode=="distance" else "",
                                 event_state="settled" if kind=="distance_step" else self.state,
                                 direction=self.direction, nominal=self.nominal,
                                 level=self.level_index+1 if self.level_index>=0 else "",
-                                target_mm=0 if self.action in ("return","distance_return","scout_return") else
+                                target_mm=0 if self.action in ("return","distance_return","range_return","scout_return") else
                                 self.targets[self.level_index] if 0<=self.level_index<len(self.targets) else "",
                                 end_height=self.end_height, end_reason=self.end_reason,
                                 goal=self.goal, sent=self.sent,
@@ -222,13 +293,14 @@ class Controller:
         self.settled_at=None
         self.pending_level=None
         if fault and self.mode=="distance":
+            self.seed_points=[]
             self.calibration=[];self.calibration_ceiling=None
 
-    def return_floor(self, now, scout=False):
+    def return_floor(self, now):
         self.direction="down"
         self.pending_level=None
         self.nominal=0
-        self._request(ZERO,"scout_return" if scout else "return",now)
+        self._request(ZERO,"return",now)
 
     def manual(self, words, now):
         if self.state not in ("idle","held","done"):
@@ -245,19 +317,41 @@ class Controller:
         if mode=="distance":
             self._start_distance(now)
             return
-        if mode not in ("level","sweep"):
+        if mode not in ("level","sweep","range"):
             raise ValueError("Unknown test")
         if mode=="level":
             # Invalidate calibration immediately when a new anchor test starts.
+            self.seed_points=[]
             self.calibration=[]; self.calibration_scout=[]; self.calibration_ceiling=None
-            self.calibration_run=0
+            self.calibration_run=0; self.calibration_source=""
         self.run_id+=1
         self.mode=mode; self.cycle=1; self.direction="up"
         self.end_height=None; self.end_reason=""; self.scout=[]; self.flat_count=0; self.targets=[]
-        self.level_index=-1; self.qualified=[]; self.last_level_pressure=0
+        self.level_index=-1; self.qualified=[]; self.level_offsets=ZERO
+        self.high_backoffs=0; self.last_level_height=None
         self.contact_ceiling=self.cfg.approx_end-self.cfg.margin
         self.sweep_ps=[]; self.sweep_index=0; self.sweep_limit=False; self.pending_level=None
-        self._common(0,"scout" if mode=="level" else "sweep",now)
+        self.last_sample=sample
+        if mode in ("level","range"):
+            # Shared equal-pressure scan, starting from parked. No anchor
+            # or differential trim is used during discovery.
+            self.low_scout=[]
+            self.scout_phase="onset"
+            self.scout=[(0,0.)]
+            self.scout_onset=None
+            self.scout_trace=deque()
+            self.scout_peak_sample=None
+            self.scout_peak_p=0
+            self.scout_stop_pressure=0
+            self.scout_stop_reason=""
+            self.scout_plateau_seen=False
+            self.scout_recontact_since=None
+            self.scout_recontact=None
+            self.range_result=None
+            self.nominal=0
+            self._next_scout(now)
+        else:
+            self._common(0,"sweep",now)
 
     def _fail(self, reason, sample, now):
         self._event("fault",sample,reason,now)
@@ -268,7 +362,7 @@ class Controller:
         self.last_sample=live
         if self.state in ("idle","done","fault"):
             return
-        returning=self.state=="waiting" and self.action in ("return","scout_return","distance_return")
+        returning=self.state=="waiting" and self.action in ("return","distance_return","range_return","scout_return")
         if not returning:
             if live is None:
                 self._fail("Sensor data stale/missing — pressure increases suspended",live,now)
@@ -280,7 +374,7 @@ class Controller:
             if max(abs(live.roll-self.cfg.target_roll),abs(live.pitch-self.cfg.target_pitch))>self.cfg.tilt_limit:
                 self._fail("Inclination exceeds the configured test bound",live,now)
                 return
-            if self.action=="scout" and live.height>self.cfg.approx_end+self.cfg.end_band:
+            if self.action in ("scout_ramp","scout_peak","scout_descent") and live.height>self.cfg.approx_end+self.cfg.end_band:
                 self._fail("Encoder exceeds anticipated contact range; verify setup",live,now);return
             if self.mode=="sweep" and self.action=="sweep" and self.direction=="up" and live.height>=self.contact_ceiling and not self.sweep_limit:
                 # Freeze the actual in-flight pressure so there is no further
@@ -291,11 +385,45 @@ class Controller:
                 self.settled_at=None
             if self.mode=="manual" and live.height>=self.contact_ceiling and any(b>a for a,b in zip(self.sent,self.goal)):
                 self._fail("Manual move reached contact-range margin",live,now);return
-            if self.mode in ("level","distance") and self.action not in ("scout","scout_return","return","distance_return") and self.level_index>=0:
-                if live.height >= self.contact_ceiling:
+            if self.mode=="level" and self.scout_phase=="onset" and self.action=="scout_ramp" and live.height>=self.contact_ceiling:
+                self._fail("Contact-range margin reached during low-height discovery",live,now);return
+            if self._highest_active() and self.action not in ("return","distance_return"):
+                if live.height>self.cfg.approx_end+self.cfg.end_band:
+                    self._fail("Encoder exceeds anticipated contact range; verify setup",live,now);return
+                if live.height>=self.contact_ceiling and self.action!="high_backoff":
+                    # Cancel any ongoing seek or tilt probe, reducing from
+                    # the last transmitted vector, not the unachieved goal.
+                    self._high_backoff(now,live,"Contact margin reached");return
+                if self.action=="high_backoff" and any(b>a for a,b in zip(self.sent,self.goal)):
+                    self._fail("Highest-point recovery would increase a valve pressure",live,now);return
+                if self.action=="high_seek" and live.height>=self.targets[3] and any(b>a for a,b in zip(self.sent,self.goal)):
+                    self.nominal=self.sent[FL]
+                    self._request(self.sent,"high_seek",now)
+                    self.status="Level 4/4: target reached — settling"
+            elif self.mode in ("level","distance") and self.action not in ("scout_ramp","scout_peak","scout_descent","return","distance_return","scout_return") and self.level_index>=0:
+                # After endpoint discovery the encoder may be disengaged.
+                # Only allow a non-increasing vector until verified recontact.
+                descending_recontact=(self.action=="reacquire" and self.state=="waiting" and
+                                      all(b<=a for a,b in zip(self.sent,self.goal)))
+                if live.height>=self.contact_ceiling and not descending_recontact:
                     self._fail("Contact-range margin reached during levelling",live,now)
                     return
+            if (self.mode=="level" and self.action=="level_travel" and
+                    live.height>=self.targets[self.level_index] and
+                    any(b>a for a,b in zip(self.sent,self.goal))):
+                self.nominal=self.sent[FL]
+                self._request(self.sent,"approach",now)
+                self.status=f"Level {self.level_index+1}/4: target reached — settling"
         if self.state!="waiting":
+            return
+        if self.action=="scout_ramp":
+            self._ramp_tick(now,live)
+            return
+        if self.action=="scout_peak":
+            self._peak_tick(now,live)
+            return
+        if self.action=="scout_descent":
+            self._descent_tick(now,live)
             return
         if self.sent!=self.goal:
             self.settled_at=None
@@ -311,20 +439,24 @@ class Controller:
             self.state="idle"; self.status="Zero pressure commanded — verify the parked position"
             self._event("return",avg,"zero commanded",now)
             return
-        if self.action=="distance_return":
+        if self.action in ("distance_return","range_return","scout_return"):
+            if self.action=="scout_return":
+                if (live is not None and avg is not None and avg.stable and abs(avg.height)<=1 and
+                        abs(live.height)<=1 and max(abs(live.roll-self.cfg.target_roll),abs(live.pitch-self.cfg.target_pitch))<=self.cfg.tilt_limit):
+                    self._event("scout_parked",avg,"parked datum verified; starting level 1",now)
+                    self.level_index=0;self.direction="up"
+                    self._begin_level(now)
+                elif elapsed>=self.cfg.timeout:
+                    self._fail("Parked position not confirmed after discovery; inspect before calibrating",live,now)
+                return
+            range_check=self.action=="range_return"
             if avg is not None and avg.stable and abs(avg.height)<=1:
                 self.state="done"
-                self.status=f"Distance sweep complete; {self.distance_failures} outside tolerance. Confirm parked position."
+                self.status=("Range check complete — "+self.end_reason+". Confirm parked position." if range_check else
+                             f"Distance sweep complete; {self.distance_failures} outside tolerance. Confirm parked position.")
                 self._event("return",avg,"zero commanded; parked datum verified by encoder",now)
             elif elapsed>=self.cfg.timeout:
-                self._fail("Parked position not confirmed by encoder after distance sweep",live,now)
-            return
-        if self.action=="scout_return":
-            if avg is not None and avg.stable and abs(avg.height)<=1:
-                self.state="reseat"; self.status="Scout complete — confirm the parked position, then continue"
-                self._event("return",avg,"parked reading; operator confirmation required",now)
-            elif elapsed>=self.cfg.timeout:
-                self._fail("Return not confirmed by encoder; inspect platform",live,now)
+                self._fail("Parked position not confirmed by encoder after "+("range check" if range_check else "distance sweep"),live,now)
             return
         if avg is None or not avg.stable:
             if elapsed>=self.cfg.timeout:
@@ -338,78 +470,281 @@ class Controller:
         if a=="manual":
             self._event("manual",s,"contact range reached; height unverified" if s.height>=self.contact_ceiling else "settled",now,settle_s=elapsed)
             self.state="held"; self.status="Manual pressures held"
-        elif a=="scout":
-            self._scout_point(now,s,elapsed)
         elif a=="sweep":
             self._sweep_point(now,s,elapsed)
         elif self.mode=="distance":
             self._distance_settled(now,s,elapsed)
-        elif a=="approach":
+        elif a in ("high_seek","high_backoff"):
+            self._highest_settled(now,s,elapsed)
+        elif a=="reacquire":
+            self._event("reacquire",s,"contact not verified" if s.height>=self.contact_ceiling else "settled inside contact margin",now,settle_s=elapsed)
+            if s.height>=self.contact_ceiling:
+                self._fail("Encoder did not return inside contact margin after endpoint discovery",s,now)
+                return
+            self.action="approach"
+            self._approach_point(now,s,elapsed)
+        elif a in ("approach","level_travel"):
             self._approach_point(now,s,elapsed)
         elif a in ("probe_roll","probe_pitch","trim"):
-            self._level_result(now,s,elapsed)
+            if self._highest_active() and s.height>self._highest_upper():
+                self._high_backoff(now,s,"Settled trim raised highest point above its upper target")
+            else:
+                self._level_result(now,s,elapsed)
 
-    def _scout_point(self,now,s,elapsed):
-        prev=self.scout[-1] if self.scout else None
-        self.scout.append((self.nominal,s.height))
-        near=s.height>=self.cfg.approx_end-self.cfg.end_band
-        stalled=bool(prev and self.nominal>prev[0] and abs(s.height-prev[1])<=self.cfg.flat)
-        # Ignore the parked deadband. A sustained early plateau after real lift
-        # is still ambiguous; stop rather than forcing pressure to the ceiling.
-        self.flat_count=self.flat_count+1 if stalled and s.height>=self.cfg.low else 0
-        flat=stalled and near or self.flat_count>=2
-        self._event("scout",s,"possible contact loss / plateau" if flat else "settled",now,settle_s=elapsed)
-        if flat or self.nominal>=self.cfg.ceiling:
-            self.end_height=s.height
-            self.end_reason=("near-end plateau (contact lost or equilibrium)" if near else "early plateau; endpoint not verified") if flat else "pressure ceiling; endpoint not established"
-            self.contact_ceiling=s.height-self.cfg.margin
-            # Use the highest previously observed distinct point strictly below
-            # the contact ceiling; keep room for subsequent pressure trims.
-            candidates=[h for p,h in self.scout if h < self.contact_ceiling-.5]
-            high=max(candidates,default=0)
-            if high<=self.cfg.low+3:
-                self._fail("Insufficient measured in-contact range",s,now);return
-            self.targets=[self.cfg.low+(high-self.cfg.low)*i/3 for i in range(4)]
-            self._event("scout_end",s,self.end_reason,now,highest_test_mm=high)
-            self.return_floor(now,scout=True)
+    def _next_scout(self,now):
+        self._level_pressure(self.nominal+self.cfg.step,"scout_ramp",now)
+        self.status=("Discovering 1 mm lift onset — continuous ramp" if self.scout_phase=="onset"
+                     else "Discovering upper range — continuous ascent")
+
+    def _observe_peak(self,s):
+        if self.scout_peak_sample is None or s.height>self.scout_peak_sample.height:
+            self.scout_peak_sample=Sample(s.height,s.roll,s.pitch,False)
+            self.scout_peak_p=self.sent[FL]
+
+    def _trace_flat(self,now,s,direction):
+        """Short rolling encoder span, with actual pressure movement.
+
+        A plateau candidate is not a proof of contact loss. Initial parked
+        deadband is excluded, and no further increase follows detection.
+        """
+        self.scout_trace.append((now,self.sent[FL],s.height))
+        while len(self.scout_trace)>1 and self.scout_trace[1][0]<=now-SCOUT_PLATEAU_WINDOW:
+            self.scout_trace.popleft()
+        t,p,_=self.scout_trace[0]
+        if now-t<SCOUT_PLATEAU_WINDOW-1e-6 or not self.scout_onset:return False
+        hs=[x[2] for x in self.scout_trace]
+        return ((self.sent[FL]-p)*direction>=SCOUT_PLATEAU_PRESSURE and
+                min(hs)>=.5 and max(hs)-min(hs)<=self.cfg.flat)
+
+    def _ramp_tick(self,now,s):
+        self._observe_peak(s)
+        if self.scout_onset is None and s.height>=1.:
+            self.scout_onset=(s.height,self.sent[FL])
+            self.scout_phase="high"
+            self.scout_trace.clear()
+            self._event("scout_onset",Sample(s.height,s.roll,s.pitch,False),
+                        "first observed lift >= 1 mm; provisional",now)
+        flat=self._trace_flat(now,s,1)
+        p=self.sent[FL]
+        limit=p>=self._pressure_bounds()[1]
+        # No dwell at any ramp increment. Log observed pressure/height
+        # pairs at the configured step and at the in-flight stopping vector.
+        if (self.sent==self.goal or flat or limit) and p>self.scout[-1][0]:
+            self.scout.append((p,s.height))
+            self._event("scout_ramp",Sample(s.height,s.roll,s.pitch,False),"moving; provisional",now)
+        if flat or limit:
+            self.scout_stop_pressure=p
+            self.scout_stop_reason="pressure ceiling" if limit else "plateau candidate"
+            self.scout_plateau_seen=flat
+            self.nominal=p
+            self._request(self.sent,"scout_peak",now)
+            self.scout_trace.clear()
+            self.status=f"{self.scout_stop_reason} — brief peak observation"
+        elif self.sent==self.goal:
+            self.nominal=p
+            self._next_scout(now)
+
+    def _peak_tick(self,now,s):
+        self._observe_peak(s)
+        # A brief observation lets residual motion appear without requiring
+        # the 5–45 s stationary-position settling criterion.
+        self.scout_trace.append((now,self.sent[FL],s.height))
+        if now-self.request_at<SCOUT_PEAK_OBSERVE:return
+        hs=[x[2] for x in self.scout_trace if x[0]>=now-SCOUT_PLATEAU_WINDOW]
+        if len(hs)>=2 and min(hs)>=1 and max(hs)-min(hs)<=self.cfg.flat:
+            self.scout_plateau_seen=True
+        self._event("scout_peak",Sample(s.height,s.roll,s.pitch,False),
+                    self.scout_stop_reason+"; brief observation, not a settled anchor",now)
+        # No lift within the pressure ceiling: there is no recontact
+        # motion to search for. Report the limited range rather than claim
+        # contact loss.
+        if self.scout_peak_sample.height<1:
+            self._finish_discovery(now,s)
+            return
+        # A lift appearing only during the brief hold is still provisional.
+        if self.scout_onset is None:
+            self.scout_onset=(s.height,self.sent[FL])
+            self._event("scout_onset",Sample(s.height,s.roll,s.pitch,False),
+                        "first lift observed at held peak; provisional",now)
+        self.direction="down"
+        self.scout_trace.clear()
+        self.scout_recontact_since=None
+        self._common(max(0,self.scout_stop_pressure-SCOUT_DESCENT_LIMIT),"scout_descent",now)
+        self.status="Slow descent — checking encoder resumes movement"
+
+    def _descent_tick(self,now,s):
+        # The downward search never requests a pressure increase.
+        if any(b>a for a,b in zip(self.sent,self.goal)):
+            self._fail("Discovery descent requested a pressure increase",s,now);return
+        self._observe_peak(s)
+        if self._trace_flat(now,s,-1):self.scout_plateau_seen=True
+        drop=self.scout_peak_sample.height-s.height
+        if drop>=max(SCOUT_RECONTACT_DROP,3*self.cfg.flat):
+            if self.scout_recontact_since is None:self.scout_recontact_since=now
+            if now-self.scout_recontact_since>=SCOUT_RECONTACT_CONFIRM:
+                self.scout_recontact=(s.height,self.sent[FL])
+                self._event("scout_recontact",Sample(s.height,s.roll,s.pitch,False),
+                            "encoder responded during descent; provisional",now)
+                self._finish_discovery(now,s)
+                return
+        else:self.scout_recontact_since=None
+        # If the bounded descent reaches its pressure limit, hold briefly
+        # to permit a delayed response, then stop the test if unverified.
+        if self.sent==self.goal:
+            if self.settled_at is None:self.settled_at=now
+            elif now-self.settled_at>=min(self.cfg.timeout,5.):
+                self._fail("Encoder did not resume movement within the bounded discovery descent",s,now)
+        elif now-self.request_at>=SCOUT_DESCENT_LIMIT/min(self.cfg.discovery_slew,self.cfg.slew)+self.cfg.timeout:
+            self._fail("Discovery descent timed out",s,now)
+
+    def _scout_lookup(self):
+        """Provisional ascending pressure readings, not equilibrium knots."""
+        return self.scout
+
+    def _finish_discovery(self,now,s):
+        peak=self.scout_peak_sample
+        self.end_height=peak.height
+        near=peak.height>=self.cfg.approx_end-self.cfg.end_band
+        if self.scout_plateau_seen:
+            plateau="near-end plateau (contact lost or equilibrium)" if near else "early plateau; endpoint not verified"
+            self.end_reason=("pressure ceiling; "+plateau if self.scout_stop_reason=="pressure ceiling" else plateau)
         else:
-            self._common(min(self.cfg.ceiling,self.nominal+self.cfg.step),"scout",now)
+            self.end_reason=("pressure ceiling; endpoint not established" if self.scout_stop_reason=="pressure ceiling"
+                             else "candidate plateau; endpoint not verified")
+        self.range_result=(peak.height,self.scout_peak_p,self.end_reason)
+        # The peak may have risen after pressure increases stopped. Extend
+        # only the provisional lookup at the last ascending pressure;
+        # never mix descending observations into the ascending curve.
+        if self.scout and peak.height>self.scout[-1][1]:
+            self.scout[-1]=(self.scout[-1][0],peak.height)
+        detail=f"Maximum observed {peak.height:.2f} mm at {self.scout_peak_p} mbar; "+self.end_reason
+        if self.scout_recontact:
+            detail+=f"; descent response {self.scout_recontact[0]:.2f} mm at {self.scout_recontact[1]} mbar"
+        if self.mode=="range":
+            self._event("scout_end",Sample(s.height,s.roll,s.pitch,False),self.end_reason,now,reason=detail)
+            self.direction="down";self.nominal=0
+            self._request(ZERO,"range_return",now)
+            self.status="Range discovered — returning to parked"
+            return
+        self.contact_ceiling=min(self.cfg.approx_end,peak.height)-self.cfg.margin
+        high=self.contact_ceiling-max(1.,self.cfg.margin)
+        lookup=self._scout_lookup()
+        if self.scout_onset is None or high<=self.cfg.low+3:
+            self._event("scout_end",Sample(s.height,s.roll,s.pitch,False),self.end_reason,now,reason=detail)
+            self._fail("Insufficient measured range; no four-point test",s,now);return
+        try:
+            interpolate_pressure(lookup,self.cfg.low)
+            interpolate_pressure(lookup,high)
+        except ValueError:
+            self._fail("Four-point targets not bracketed by discovery",s,now);return
+        self.targets=[self.cfg.low+(high-self.cfg.low)*i/3 for i in range(4)]
+        self._event("scout_end",Sample(s.height,s.roll,s.pitch,False),self.end_reason,now,
+                    highest_test_mm=high,reason=detail)
+        self.direction="down";self.nominal=0
+        self._request(ZERO,"scout_return",now)
+        self.status="Range discovered — returning to parked before four-point calibration"
 
     def continue_levels(self, now, sample):
-        if self.state=="reseat":
-            if sample is None or not sample.stable or abs(sample.height)>1:
-                raise ValueError("Confirm parked position and wait for stationary zero reading")
-            self.level_index=0; self.direction="up"
-        elif self.state=="next_level":
-            if sample is None or not sample.stable:
-                raise ValueError("Wait for a fresh stationary reading before continuing")
-            self.level_index+=1
-        else:
+        if self.state!="next_level":
             raise ValueError("No level awaiting confirmation")
+        if sample is None or not sample.stable:
+            raise ValueError("Wait for a fresh stationary reading before continuing")
+        self.last_sample=sample
+        self.level_index+=1;self.direction="up"
         self._begin_level(now)
 
-    def _begin_level(self,now):
+    def _begin_level(self,now,reacquire=False):
         h=self.targets[self.level_index]
-        p=interpolate_pressure(self.scout,h)
-        self.approach_count=0
-        self._common(p,"approach",now)
+        p=interpolate_pressure(self._scout_lookup(),h)
+        if self.scout_onset is not None:
+            # A moving trace can overestimate the equilibrium pressure.
+            # Begin with an earlier observed height and refine at the
+            # stationary target. The final point remains downward-only.
+            if self.level_index<3:
+                p=interpolate_pressure(self._scout_lookup(),max(1.,h-(2. if self.level_index==0 else 8.)))
+            elif self.scout_recontact:
+                p=min(p,self.scout_recontact[1])
+        self.approach_count=0;self.approach_previous=None
+        if self.level_index==3 and not reacquire:
+            self.high_backoffs=0
+            self._level_pressure(p,"high_seek",now)
+            self.status="Level 4/4: initial seek / settling"
+        else:
+            self._level_pressure(p,"reacquire" if reacquire else "level_travel",now)
+            self.status=f"Level {self.level_index+1}/4: travel / settling"
+        if reacquire and any(b>a for a,b in zip(self.sent,self.goal)):
+            self._fail("Endpoint return would increase a valve pressure; inspect range",self.last_sample,now)
+
+    def _highest_active(self):
+        return self.mode=="level" and self.level_index==3 and self.state=="waiting"
+
+    def _highest_upper(self):
+        # 1 mm target tolerance, but never inside the contact margin.
+        return min(self.targets[3]+1.,self.contact_ceiling-.5)
+
+    def _highest_lower(self):
+        # A fourth anchor must still be distinctly above the previous
+        # recorded measurement; do not qualify a duplicate lower point.
+        return (self.last_level_height if self.last_level_height is not None else self.targets[2])+.5
+
+    def _high_backoff(self,now,s,reason):
+        if self.high_backoffs>=MAX_HIGHEST_BACKOFFS or min(self.sent)<=0:
+            self._fail("Highest point: encoder did not return to a usable range within the descent limit",s,now)
+            return
+        # The old request may have been interrupted mid-slew, so retain
+        # the differential offsets of the actual last sent vector.
+        d=min(self.cfg.step,min(self.sent))
+        words=tuple(v-d for v in self.sent)
+        self.level_offsets=tuple(v-self.sent[FL] for v in self.sent)
+        self.nominal=words[FL]
+        self.high_backoffs+=1
+        self.direction="down"
+        self._request(words,"high_backoff",now)
+        self.status=f"Level 4/4: stepping down for encoder contact ({self.high_backoffs}/{MAX_HIGHEST_BACKOFFS})"
+        self._event("highest_backoff",s,reason,now,reason=f"Down {d} mbar; {reason}")
+
+    def _highest_settled(self,now,s,elapsed):
+        self._event("highest_approach",s,"settled",now,settle_s=elapsed)
+        if s.height>self._highest_upper() or (self.last_sample is not None and self.last_sample.height>=self.contact_ceiling):
+            self._high_backoff(now,s,"Settled highest reading above target / contact margin")
+            return
+        if s.height<=self._highest_lower():
+            self._fail("Highest point: descended to or below previous measurement; no distinct upper anchor",s,now)
+            return
+        # Any lower, valid, settled height is acceptable for this point.
+        # Never chase a nominal height upwards after the initial seek.
+        self._start_levelling(now,s)
 
     def _approach_point(self,now,s,elapsed):
         target=self.targets[self.level_index]
         self._event("approach",s,"settled",now,settle_s=elapsed)
-        # Fine pressure steps toward the target, then accept actual settled lift.
-        # Moving the other five pressures will change FL lift somewhat.
+        # Refine common pressure without discarding prior differential trim.
         err=target-s.height
         if abs(err)>1.0 and self.approach_count<8:
             d=max(1,self.cfg.step//4)
-            p=max(0,min(self.cfg.ceiling,self.nominal+(d if err>0 else -d)))
+            if self.approach_previous is None and self.scout_onset is not None:
+                try:
+                    lookup=self._scout_lookup()
+                    slope=(interpolate_pressure(lookup,target+1)-interpolate_pressure(lookup,target-1))/2
+                    d=max(1,min(self.cfg.step,int(round(.8*abs(err*slope)))))
+                except ValueError:pass
+            if self.approach_previous is not None:
+                p0,h0=self.approach_previous
+                if abs(s.height-h0)>.05 and (self.nominal-p0)*(s.height-h0)>0:
+                    d=max(1,min(self.cfg.step,int(round(.8*abs(err*(self.nominal-p0)/(s.height-h0))))))
+            lo,hi=self._pressure_bounds()
+            p=max(lo,min(hi,self.nominal+(d if err>0 else -d)))
             if p!=self.nominal:
+                self.approach_previous=(self.nominal,s.height)
                 self.approach_count+=1
-                self._common(p,"approach",now)
+                self._level_pressure(p,"approach",now)
                 return
         if abs(err)>5:
             self._fail("Could not approach nominal height within 5 mm; inspect scout and pressure step",s,now)
             return
+        self._start_levelling(now,s)
+
+    def _start_levelling(self,now,s):
         self.base=self.goal
         self.before=s
         self.level_start=now
@@ -487,48 +822,84 @@ class Controller:
         self._level_unavailable(now,s,"Pressure or trim limit reached")
 
     def _level_done(self,now,s,result,reason=""):
+        if self._highest_active():
+            if s.height<=self._highest_lower():
+                self._fail("Highest point: not distinctly above previous measurement after trim",s,now);return
+            if s.height>self._highest_upper():
+                self._high_backoff(now,s,"Highest-point trim exceeded upper target");return
+            if self.high_backoffs or abs(s.height-self.targets[3])>1:
+                details=f"Highest target {self.targets[3]:.1f} mm; actual {s.height:.1f} mm; {self.high_backoffs} downward steps"
+                reason=(reason+"; " if reason else "")+details
         self.pending_level=dict(sample=s,result=result,reason=reason,initial=self.before,
                                 initial_words=self.base,final_words=self.goal,elapsed=now-self.level_start)
         self.state="manual_measure"; self.status=f"Level {self.level_index+1}/4: {result}. Enter manual top heights."
+        if self.mode=="level" and self.level_index==3:
+            self.status=f"Level 4/4: {result} at {s.height:.1f} mm (target {self.targets[3]:.1f} mm). Enter manual top heights."
         self._event("level_result",s,result+((": "+reason) if reason else ""),now,
-                    initial=self.before,initial_words=self.base,level_s=now-self.level_start)
+                    initial=self.before,initial_words=self.base,level_s=now-self.level_start,reason=reason)
 
     def record_manual(self,now,live,avg,manual_top,skip=False):
         if self.state!="manual_measure" or self.pending_level is None:
             raise ValueError("No level result awaiting manual readings")
         if live is None or avg is None or not avg.stable:
             raise ValueError("Wait for fresh stable measurement before recording")
+        # Preserve manual observations separately when drift prevents
+        # qualification. A rejected reading is never a calibration anchor.
+        manual={}
+        for pt in ("FL","FR","RC"):
+            top=None if skip else manual_top.get(pt)
+            absolute,lift=corrected_manual(top,self.cfg.plate,self.cfg.seated_contact)
+            manual[pt]=(top,absolute,lift)
+        # Do not automatically move the platform once manual measurement is
+        # enabled. A drift outside the fourth point's usable range is a fault.
+        if self.mode=="level" and self.level_index==3 and (
+                max(live.height,avg.height)>self._highest_upper() or avg.height<=self._highest_lower()):
+            self._event("manual_drift",avg,"outside usable range; not qualified",now,manual=manual)
+            self._fail("Highest-point reading no longer in usable range; inspect and save partial test",avg,now)
+            raise ValueError(self.status)
         # Don't claim that old angles/height remained valid while measuring.
         original=self.pending_level
-        if max(abs(avg.roll-original["sample"].roll),abs(avg.pitch-original["sample"].pitch))>.05 or abs(avg.height-original["sample"].height)>.2:
+        if not skip and (max(abs(avg.roll-original["sample"].roll),abs(avg.pitch-original["sample"].pitch))>.05 or abs(avg.height-original["sample"].height)>.2):
+            self._event("manual_drift",avg,"changed during manual measurement; recheck",now,manual=manual)
             original["sample"]=avg
             error=max(abs(avg.roll-self.cfg.target_roll),abs(avg.pitch-self.cfg.target_pitch))
             original["result"]="preferred" if error<=.1 else "acceptable" if error<=.2 else "unsuccessful"
             self.status="Settled pose changed. Recheck manual readings before recording."
             raise ValueError("Settled pose changed. Recheck manual heights at current pose and record again")
+        error=max(abs(avg.roll-self.cfg.target_roll),abs(avg.pitch-self.cfg.target_pitch))
+        original["result"]="preferred" if error<=.1 else "acceptable" if error<=.2 else "unsuccessful"
         if not skip and (manual_top.get("FR") is None or manual_top.get("RC") is None):
             raise ValueError("Enter front-right and rear-centre top heights, or explicitly skip")
-        manual={}
-        for pt in ("FL","FR","RC"):
-            top=manual_top.get(pt)
-            absolute,lift=corrected_manual(top,self.cfg.plate,self.cfg.seated_contact)
-            manual[pt]=(top,absolute,lift)
         self._event("level",avg,original["result"]+(" (manual skipped)" if skip else ""),now,
                     initial=original["initial"],initial_words=original["initial_words"],
                     level_s=original["elapsed"],manual=manual,reason=original["reason"])
         if original["result"] in ("preferred","acceptable") and 0 < avg.height < self.contact_ceiling:
             self.qualified.append((avg.height,tuple(self.sent)))
         self.pending_level=None
-        if self.level_index==3:
-            # A completed four-point test is the only source of seeds.
+        self.last_level_height=avg.height
+        # Preserve the actual differential pressure vector for the next move.
+        self.level_offsets=tuple(v-self.sent[FL] for v in self.sent)
+        if self.level_index==0:
+            # Keep the independently measured ascending discovery intact
+            # for the remaining targets. Below the first calibrated anchor,
+            # only retain compatible low-range knots.
+            p=self.sent[FL]
+            self.low_scout=[(q,h) for q,h in self._scout_lookup() if q<p and h<avg.height-.05]
+        if len(self.qualified)>=2:
+            # Keep qualified partial tests available after a hold/return.
+            self.calibration=[]
+            # Rebuild from recorded points only.
             qualified=sorted(self.qualified)
-            if len(qualified)>=2 and all(b[0]>a[0]+.5 for a,b in zip(qualified,qualified[1:])):
+            if len(qualified)>=2 and all(b[0]>a[0]+.5 and b[1][FL]>a[1][FL] for a,b in zip(qualified,qualified[1:])):
                 self.calibration=qualified
                 self.calibration_run=self.run_id
-                self.calibration_scout=list(self.scout)
+                self.calibration_source=""
+                h0,w0=qualified[0]
+                self.calibration_scout=[(q,h) for q,h in self._scout_lookup() if q<w0[FL] and 0<=h<h0-.05]+[(w0[FL],h0)]
                 self.calibration_ceiling=self.contact_ceiling
                 self.calibration_end=self.end_height
                 self.calibration_reason=self.end_reason
+        if self.level_index==3:
             self.state="held";self.status=f"Four levels recorded; {len(self.calibration)} qualified anchors. Return to parked position."
         else:
             self.state="next_level"
@@ -538,14 +909,35 @@ class Controller:
     def predicted_level_span(self,s):
         return level_span(s.roll,s.pitch,self.points,self.cfg.target_roll,self.cfg.target_pitch)
 
+    def use_calibration(self, data):
+        """Install validated CSV anchors without requesting movement."""
+        if self.state not in ("idle", "done") or self.sent != ZERO:
+            raise ValueError("Return to the parked position before loading calibration")
+        self.seed_points=list(data.get("selected_seeds",[]))
+        self.calibration=list(data["anchors"])
+        self.calibration_scout=list(data["seed_scout"] if self.seed_points else data["scout"])
+        self.calibration_ceiling=data["ceiling"]
+        self.calibration_end=data["end"]
+        self.calibration_reason=data["reason"]
+        self.calibration_run=data["run"]
+        self.calibration_source=data["source"]+(" [provisional seeds]" if self.seed_points else "")
+
+    def sweep_high(self):
+        # Leave extra room below contact loss; never extrapolate beyond
+        # the last selected point or exceed the user's chosen end.
+        return min((self.seed_points or self.calibration)[-1][0],
+                   self.calibration_ceiling-max(1.,self.cfg.margin),
+                   self.cfg.distance_end or float("inf"))
+
     def _start_distance(self,now):
         if len(self.calibration)<2 or self.calibration_ceiling is None:
-            raise ValueError("Complete a qualified four-point levelling test in this armed session first")
-        high=min(self.calibration[-1][0],self.calibration_ceiling-1.)
-        up=target_heights(high,self.cfg.distance_low_step,self.cfg.distance_mid_step,self.cfg.distance_high_step)
+            raise ValueError("Load a calibration CSV or record at least two qualified levelling points")
+        high=self.sweep_high()
+        up=target_heights(high,self.cfg.distance_low_step,self.cfg.distance_mid_step,self.cfg.distance_high_step,self.cfg.distance_start)
         self.run_id+=1
         self.mode="distance";self.cycle=1
         self.targets=up+list(reversed(up[:-1]))
+        self.last_good=None
         self.distance_up_count=len(up)
         self.distance_up={}
         self.distance_failures=0
@@ -559,12 +951,22 @@ class Controller:
     def _begin_distance(self,now):
         h=self.targets[self.level_index]
         self.direction="up" if self.level_index<self.distance_up_count else "down"
-        self.distance_seed_source="four-point / scout interpolation"
-        words=calibration_seed(self.calibration,self.calibration_scout,h,interpolate_pressure,self.cfg.ceiling)
+        self.distance_seed_source="loaded CSV / scout interpolation" if self.calibration_source else "four-point / scout interpolation"
+        words=calibration_seed(self.seed_points or self.calibration,self.calibration_scout,h,interpolate_pressure,self.cfg.ceiling)
         if self.direction=="down" and h in self.distance_up:
             words=self.distance_up[h]
             self.distance_seed_source="ascending distance point"
+        self.raw_seed=tuple(words)
+        if self.last_good and self.direction==self.last_good[0]:
+            # Carry only half the previous successful residual. Keep the
+            # absolute trim envelope referenced to the unmodified lookup.
+            limit=min(self.cfg.correction,self.cfg.trim_limit)
+            candidate=tuple(v+max(-limit,min(limit,round(d*.5))) for v,d in zip(words,self.last_good[1]))
+            if all(0<=v<=self.cfg.ceiling for v in candidate) and candidate!=words:
+                words=candidate
+                self.distance_seed_source+=" + prior correction"
         self.distance_seed=tuple(words)
+        self.last_height_step=None
         self.base=self.distance_seed
         self.nominal=words[FL]
         self.distance_count=0
@@ -576,7 +978,7 @@ class Controller:
 
     def _distance_allowed(self,words):
         return all(0<=v<=self.cfg.ceiling and abs(v-b)<=self.cfg.trim_limit
-                   for v,b in zip(words,self.distance_seed))
+                   for v,b in zip(words,self.distance_seed)) and all(abs(v-b)<=self.cfg.trim_limit for v,b in zip(words,self.raw_seed))
 
     def _distance_settled(self,now,s,elapsed):
         self.distance_last_settle=elapsed
@@ -604,18 +1006,32 @@ class Controller:
                              (s.pitch-old.pitch)/self.probe_amount))
             if self.action=="probe_roll":
                 self._probe(now,s,PITCH,"probe_pitch");return
+        # A tilt probe itself changes lift. Use the measured response
+        # before adjusting common pressure, rather than discarding it.
+        if len(self.jac)==2 and span>self.cfg.distance_level_tol and (
+                self.action=="probe_pitch" or abs(err)<=2 or self.action=="distance_height"):
+            self._correct(now,s)
+            return
         # Re-correct lift after inclination trims. Change all six by the same
         # bounded increment, keeping the learned differential offsets.
         if abs(err)>self.cfg.distance_height_tol:
-            slope=pressure_slope(self.calibration,self.calibration_scout,target,
+            slope=pressure_slope(self.seed_points or self.calibration,self.calibration_scout,target,
                                  interpolate_pressure,self.cfg.ceiling)
+            if self.action=="distance_height" and self.last_height_step:
+                old,delta=self.last_height_step
+                response=s.height-old
+                if abs(response)>.2 and response*delta>0:
+                    slope=max(.5*slope,min(2*slope,delta/response))
+                elif err*delta>0 and abs(response)<.2:
+                    slope=max(slope,1.5*abs(delta/err))
             d=int(round(max(-self.cfg.correction,min(self.cfg.correction,.8*err*slope))))
             if d==0:d=1 if err>0 else -1
             for _ in range(10):
                 words=tuple(v+d for v in self.goal)
                 if d and self._distance_allowed(words):
                     self.nominal=words[FL]
-                    self.jac=[]
+                    self.last_height_step=(s.height,d)
+                    self.base=words
                     self._request(words,"distance_height",now);return
                 d=int(d/2)
             self._distance_finish(now,s,"height correction bound reached")
@@ -648,8 +1064,11 @@ class Controller:
                     distance_seed=self.distance_seed,distance_seed_source=self.distance_seed_source,
                     distance_adjustments=self.distance_count,height_error_mm=err,level_span_mm=span)
         if abs(err)>5 or span>5 or max(abs(s.roll-self.cfg.target_roll),abs(s.pitch-self.cfg.target_pitch))>.2:
-            self._fail("Distance point outside relaxed height/level bounds; inspect recorded point",s,now)
+            self._fail(f"Stopped at {h:.1f} mm: error {err:+.2f} mm, spread {span:.2f} mm, "
+                       f"roll {s.roll-self.cfg.target_roll:+.3f}°, pitch {s.pitch-self.cfg.target_pitch:+.3f}°; "
+                       f"{reason or 'outside relaxed bounds'}. Save test CSVs.",s,now)
             return
+        self.last_good=(self.direction,tuple(v-b for v,b in zip(self.sent,self.raw_seed))) if within else None
         if self.direction=="up" and (within or acceptable):
             self.distance_up[h]=tuple(self.sent)
         if self.level_index+1>=len(self.targets):

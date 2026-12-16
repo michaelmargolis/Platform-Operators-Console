@@ -1,2 +1,2 @@
 """Platform measurement and direct-pressure engineering tester."""
-__version__ = "5.0.0"
+__version__ = "19.0.0"

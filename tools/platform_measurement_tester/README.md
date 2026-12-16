@@ -1,4 +1,4 @@
-# Platform Measurement Tester v5.0.0
+# Platform Measurement Tester v18.0.0
 
 ## Purpose and scope
 
@@ -10,7 +10,588 @@ Live mode is an engineering commissioning tool, not the POC motion or
 safety controller. It deliberately bypasses pose, DtoP, park/unpark and
 workspace/actuator-length calculations. It is not for occupied operation.
 
-## v5: full-range levelled distance sweep
+## v19: continuous range discovery, downward response and clearer tabs
+
+Extract this ZIP over the existing POC checkout; it replaces the tester
+directory, not the runtime or D-to-P curves. Both **Range check** and
+**Start 4-point levelling** now use the same continuous discovery.
+
+1. From a verified parked datum, raise equal pressure on all six channels.
+   Record first lift at 1 mm without stopping. Keep the low-clearance
+   region (at least the first 30 mm, or the configured Low height if greater)
+   slow for useful provisional low-range pressure seeds.
+2. Use the fast Travel slew through the middle of the range, then the
+   Discovery slew within 30 mm of Expected end (or the larger configured
+   end band). There are no intermediate stationary checkpoints.
+3. Stop ascent at the pressure ceiling (default 6000 mbar) or when the
+   encoder span is within the configured flat threshold over 1.25 s,
+   despite at least 50 mbar of actual command increase after lift onset.
+   Hold the last command briefly (1.5 s) to observe residual motion.
+4. Descend at the Discovery slew, without an upward retry. A drop of at
+   least 1 mm (or three times the configured flat threshold, if larger),
+   sustained for 0.25 s, confirms that the encoder responds again.
+   Track the maximum observed height even if it rises during initial
+   descent. This is evidence of response, not independent proof of
+   physical contact or the platform's absolute maximum. Stop and report
+   a fault if no response is found within a 2000 mbar decrease and
+   a brief wait (up to 5 s). If no lift occurred, report the limited
+   range instead.
+5. Return quickly to parked, slowing in the final 30 mm. In the
+   four-point workflow, wait for fresh stable parked readings and then
+   automatically approach the first target. The four targets still use
+   the configured Low height and the observed endpoint/contact margin.
+   Fine approach and levelling retain their existing bounds. The fourth
+   point seeks once, then only steps down for height recovery if needed.
+6. Record manual measurements, continue, and save as before.
+
+Default pressure rates remain 900 mbar/s travel, 300 mbar/s fine and
+100 mbar/s discovery. Existing configured rates, pressure ceiling,
+measurement tolerances and parked verification remain applicable.
+The mid-range moving pressure/height trace is provisional only; the
+first three target seeds use conservative height offsets and the fourth
+seed is capped by the observed descending response pressure. Retain only
+stationary qualified four-point measurements as calibration anchors.
+CSV columns are unchanged; discovery events are `scout_onset`,
+`scout_ramp`, `scout_peak`, `scout_recontact`, `scout_end` and
+`scout_parked` (four-point mode). Peak/response samples are provisional;
+the endpoint column records the maximum, not the descending sample.
+Previous CSVs retain their existing loader behaviour.
+
+Selected main tabs, pressure sub-tabs and test parameter tabs are now
+bold dark blue with pale blue background and blue underline.
+
+### Offline regression
+
+71 unit/GUI tests pass. 15/17 accelerated model scenarios pass, the same
+two strict preferred-tolerance stress misses as v18 (hysteresis and
+coupled). All 43 distance targets using newly captured anchors meet
+preferred tolerance (worst absolute error 0.907 mm, spread 1.667 mm).
+The model and tolerance criteria have not been changed.
+
+| Simulated workflow | v18 | v19 |
+|---|---:|---:|
+| Discovery and parked return before Level 1 | 150.6 s | 69.1 s |
+| Standalone range check | 76.35 s | 69.1 s |
+| Four-point calibration including parked returns | 407.35 s | 385.7 s |
+| Four-point + full distance sweep | 1209.2 s | 1256.65 s |
+
+Provisional moving seeds can require more corrections and settling, so
+the combined test is not necessarily faster. The nominal model reached
+the 6000 mbar ceiling rather than stopping at an earlier plateau.
+These results are simulator evidence only; neither new discovery
+behaviour nor the existing travel rates have been validated on the
+live machine. Review the configured rates and bounds before live testing.
+
+## v18: discovery-first calibration and fast bulk travel (historical release)
+
+This changes the commissioning tester only; no POC runtime or D-to-P curve
+updates. Extract over an existing complete POC checkout with previous
+updates applied.
+
+### Workflow for each payload
+
+1. From a verified parked datum, arm and click **Start 4-point levelling**.
+   The confirmation covers the full initial discovery, return to parked,
+   and automatic first measurement approach.
+2. The tester raises all six equal pressures until the first observable
+   lift of at least 1 mm, stops and settles. Both provisional onset
+   (`scout_onset`) and first settled lift (`scout_min`) are logged.
+3. Continue to the low-height stationary checkpoint and approximately
+   75 mm further checkpoints as needed. Fast intermediate ramp data
+   remains provisional. Stop at an established settled plateau or the
+   configured pressure ceiling. Distinguish an early plateau or ceiling
+   from near-end contact loss/equilibrium.
+4. Calculate four targets between **Low height** (20 mm by default) and
+   the smaller of the observed endpoint and Expected end, minus two
+   contact margins (with at least 1 mm additional approach headroom).
+   205 mm expected end and 5 mm margin yield a 195 mm upper target if
+   the observed range is sufficient. Do not treat the 1 mm FL onset as a
+   levelled-clearance anchor.
+5. Automatically return to zero pressure. Wait for fresh stationary
+   parked-datum measurements before approaching Level 1. A hold, fault
+   or failed parked verification prevents this automatic restart.
+6. Travel to the four heights in ascending order using stationary scout
+   knots and previous differential trims. Refine height and level with
+   the existing small pressure increments, settle and record manual
+   measurements. Click **Continue to next height** for levels 2–4.
+   At the fourth point the existing downward-only height recovery
+   remains in effect: no upward chasing after the initial approach.
+7. After recording the fourth point, click **Return to parked position**.
+   Verify parked before a further test. Keep the established calibration
+   or export the CSVs.
+
+The independent Range Check uses the same discovery state machine but
+omits the intermediate calibration checkpoints. It records onset and endpoint
+and returns automatically to parked, without modifying existing calibration.
+
+### Pressure rates (Test parameters)
+
+| Setting | Default | Use |
+|---|---:|---|
+| Travel slew | 900 mbar/s | Bulk mid-range discovery, initial travel between calibration points and bulk return |
+| Fine slew (previous Slew) | 300 mbar/s | Final approach, small common-pressure adjustments, roll/pitch probes, high-point backoffs |
+| Discovery near end (previous Discovery slew) | 100 mbar/s | Initial onset, near upper range, stationary plateau-check increments |
+
+Bulk travel is the greater of the travel and fine settings; the near-end
+discovery rate is capped at the fine rate. A level seek reverts to fine
+rate when within 15 mm of target or 300 mbar of its command vector.
+An upward seek freezes the in-flight vector when the live target is
+detected, then settles/refines. Discovery slows at least 30 mm before the
+configured expected endpoint; return slows at 30 mm measured lift or
+300 mbar remaining on any channel. Missing or suspect samples disable
+fast travel. Existing pressure and inclination limits, hold/fault
+behaviour, dwell, tilt probe sizes and correction bounds are retained.
+No automatic upward movement following discovery until the zero-command
+return has fresh stable parked readings.
+
+These rates are commanded pressure changes, not platform velocity or an
+independent safety function. **900 mbar/s is a simulator-tested starting
+value, not a rate validated on the live platform.** Confirm the rates,
+test conditions and independent protective measures before a live run;
+reduce Travel slew if necessary. Existing configs retain their fine and
+endpoint discovery settings; the new travel setting defaults to 900 and
+is saved normally. Simple-twin defaults remain accelerated.
+
+The saved calibration loader recognises the new discovery event structure
+and uses the settled knots, with the final provisional parked deadband
+sample if available. Earlier CSVs retain their legacy reconstruction rules.
+CSV columns are unchanged. Events include `scout_onset`, `scout_min`,
+`scout_end`, `scout_parked` and the existing calibration events.
+
+The bundled simulator model has **not** been changed. The baseline report
+now includes actual virtual pressure-movement time, fast movement time,
+maximum command rate, discovery and level milestones and simulated duration
+comparison against v17. The comparison uses the same fitted plant but
+different controller sequencing/rate settings.
+
+Baseline results with the default settings (71 unit/GUI tests passed,
+15/17 accelerated scenarios passed; the same two strict preferred-tolerance
+stress misses as v17):
+
+| Simulated workflow | v17 | v18 |
+|---|---:|---:|
+| Standalone range check | 132.0 s | 76.35 s |
+| Four-point calibration including parked returns | 446.9 s | 407.35 s |
+| Four-point + full distance sweep | 1325.25 s | 1209.2 s |
+
+The fresh-anchor sweep achieved 43/43 preferred points with maximum
+absolute height error 0.982 mm and estimated level spread 1.597 mm in
+simulation. Settling, not just moving time, determines actual duration.
+No physical-platform test has been performed with these new rates.
+
+## v17: realistic offline simulator and accelerated regression (historical release)
+
+Extract the ZIP over the root of the POC checkout. This release adds an
+offline empirical test plant; it does **not** alter the live pressure
+Controller, live valve transport, distance algorithm or existing simple twin.
+
+### Run the simulator interactively
+
+From the POC root, using the tester's usual Python environment:
+
+```bat
+python -m tools.platform_measurement_tester --twin --realistic
+```
+
+Use the standard Pressure Control tabs to arm, range-check, run four-point
+levelling, record manual heights, return to parked, and run a distance sweep.
+The banner identifies the simulation; no COM ports, TCP or EasyIP endpoints
+are opened. The Fill simulated manual heights button uses underlying model
+height/attitude rather than the clipped encoder or noisy IMU. Sensor data is
+recorded normally and marked simulated; output_mode identifies the scenario.
+Physical calibration CSVs remain rejected by the GUI in simulation, and
+simulated CSVs remain rejected in physical mode.
+
+The existing `--twin` behaviour is unchanged. Realistic mode has its own
+settings/recovery directory (default `.platform_measurement_tester_realistic_twin.json`
+in your home directory; custom `--config` gets a `_realistic_twin` suffix).
+It starts with normal live-style test timings, not the fast simple-twin
+defaults. Realistic mode cannot be combined with `--live` or `--twin-ip`.
+
+Choose a stress scenario with, for example:
+
+```bat
+python -m tools.platform_measurement_tester --twin --realistic --scenario slow
+python -m tools.platform_measurement_tester --twin --realistic --scenario encoder-drop
+```
+
+| GUI scenario | Behaviour |
+|---|---|
+| nominal | Fitted unloaded response; nonlinear height, roll, pitch, pressure-reversal memory, lag and creep |
+| slow | Slower settling and greater creep |
+| hysteresis | Wider reversal deadband |
+| coupled | Weaker, cross-coupled trim response |
+| contact | Encoder loses contact at 185 mm; re-engagement hysteresis |
+| noise | Deterministic additional sub-millimetre/angle noise |
+| holdout-offset | Low-range lift/tilt residual from second physical capture, fading to zero at 30 mm |
+| encoder-drop / imu-drop | Stops the corresponding stream 8 seconds after first nonzero pressure |
+| inverted | Deliberate reversal of encoder sign |
+
+Restart the simulator to reset injected faults, history and random seed.
+No readback is supplied, matching the advisory/unavailable pressure monitor.
+
+### Run accelerated tests before using the platform
+
+The runner executes the same `Controller` with a virtual clock, 50 ms
+pressure slew increments, sensor history, synchronisation and stationary
+windows. It uses no GUI, connections, COM ports or external dependencies.
+Real settings are retained; virtual time advances without waiting in real time.
+
+```bat
+python -m tools.platform_measurement_tester.simulator_runner --scenario all --output simulator_results
+python -m tools.platform_measurement_tester.simulator_runner --scenario low-sweep --output low_test
+python -m tools.platform_measurement_tester.simulator_runner --scenario calibrated-sweep --output fresh_test
+python -m tools.platform_measurement_tester.simulator_runner --scenario all --output retest --compare simulator_results/report.json
+```
+
+The full suite covers manual movement and return, a single pressure cycle,
+range check, four-point test, a full sweep using freshly recorded anchors,
+independent short and full sweeps seeded from the captured calibration,
+slow response, stronger hysteresis, weak coupling, noise, measured holdout offset, early contact loss,
+encoder/IMU loss, inverted encoder and operator hold.
+
+A physical capture-derived calibration fixture is embedded as **offline-only**
+seed data (two confirmed points and monotonic provisional points from the
+same run). It is not installed as a live calibration and does not bypass any
+GUI CSV validation. Independent fixture cases still run if the new four-point
+test fails. The chained case uses only its newly measured anchors.
+
+Optional `--settings path.json` takes tester pressure settings and averaging
+window from a saved settings file. The fixture regression requires 0 kg and
+the original zero inclination target and compatible pressure/range settings.
+It uses the 800 mm × 1100 mm measurement geometry. Low-sweep stress cases
+end at 30 mm; pressure-sweep runs one cycle; other distance cases use the
+configured end (Auto by default). `--limit-s` sets a virtual time budget per
+case. `--help` lists all choices.
+
+Outputs:
+- `report.md`: readable per-case pass/fail.
+- `report.json`: detailed metrics, model hash, full settings, previous/current
+  comparison if requested.
+- `events.csv`: settled/adjustment/fault events, target and measured height,
+  tilt, command words, estimated spread, model true height and contact flag.
+  This is a runner diagnostic format, **not** a calibration import CSV.
+
+A preferred pass requires every distance point to meet the configured
+height and level bounds, and successful return to parked. A point classified
+as merely acceptable by the controller is intentionally a runner failure
+against the stricter preferred criterion. Injected faults pass only when
+the expected fault/hold occurs and pressure words stay unchanged afterwards.
+The default all-scenario command returns exit code 1 if any case fails.
+Use the report rather than treating this as a launcher error.
+
+### Data provenance and limits
+
+The bundled JSON is a first-pass fit from the 16 December 2026 unloaded
+4-point stream (session 20261216_122512_b4fb4c), checked independently against
+the later distance-sweep stream (20261216_132041_ee5481). Source hashes,
+fitted coefficients, fit parameters, fixture anchors and measured errors
+are included. The raw captures are not duplicated in this ZIP.
+
+The fitted variables are sensed FL lift and parked-reference roll/pitch;
+inputs are six **commanded** pressures, projected onto the two tested trim
+patterns. The model has segmented pressure response, reversible and
+hysteretic components, fast response plus slow creep. At the measured
+206.2 mm plateau the encoder stops increasing independently of the model's
+underlying platform movement; it re-engages when the platform descends.
+The true height past that point is extrapolated and not measured. Venting
+at zero pressure uses a synthetic faster decay to approximate floor contact.
+The load correction (3 mbar/kg) and stress factors are illustrative, NOT
+fitted or verified with ballast. The automated fixture cases are unloaded.
+
+Runtime replay error (RMSE, duplicate host timestamps deduplicated and
+resampled at 5 Hz):
+
+| Source | Lift | Roll | Pitch |
+|---|---:|---:|---:|
+| Fitting run | 1.54 mm | 0.046° | 0.088° |
+| Independent later sweep | 2.62 mm | 0.051° | 0.491° |
+
+The holdout pitch error is substantial (about 9.4 mm across 1100 mm for a
+0.49° pitch error alone). This model is useful for exercising logic and
+finding regressions, not certifying 1–2 mm real-platform performance or
+generating live D-to-P curves. In particular, the nominal model does not
+reproduce the exact third-step failure of the recorded physical run. The separate
+`holdout-offset` stress scenario uses observed mean low-height residuals from
+that session; this is deliberately no longer an independent validation and
+does not guarantee reproducing that individual failure.
+Other payloads need real measurements; no proposed simulated coefficients
+are changes to live control.
+
+To refit when new captures are available, use an environment with NumPy and
+SciPy installed (only necessary for fitting):
+
+```bat
+python -m tools.platform_measurement_tester.fit_simulator path/to/training/full.csv path/to/holdout/full.csv path/to/training/pressure_steps.csv
+```
+
+The fitter is currently specific to the 0 kg, inverted FL encoder and
+X,Y,Z IMU captures. Keep independent sessions for fitting and validation.
+It overwrites simulator_model.json by default; use `--output` to preserve
+the previous model. Compare reports generated with the same model hash
+and settings for meaningful controller regression comparisons.
+
+The v17 baseline (superseded in the bundled `simulator_baseline` directory by v18) ran in 17.24 seconds
+and passed 15 of 17 cases. Nominal calibration + sweep achieved 43/43
+preferred points up to 192.67 mm (worst height error 0.995 mm; worst estimated
+spread 1.82 mm). The capture-seeded full sweep achieved 43/43 preferred points
+up to 195 mm. Hysteresis and coupled-response stress cases completed but
+had respectively one and two merely acceptable points (height errors up to
+1.90 and 1.74 mm), so failed the strict preferred criterion. These are useful
+regression baselines, not reasons to relax the real tester settings.
+
+Run the unit tests (69 passed in v17):
+```bat
+python -m unittest discover -s tools/platform_measurement_tester/tests -v
+```
+
+## v16: recording timestamp collision fix
+
+Distinct encoder/IMU samples can share the same host timestamp. A recording
+now checks per-sensor arrival counters instead of host timestamps to decide
+whether the current sensor pair is new. A timer tick with no new data still
+does not generate duplicate rows, and loss of freshness is recorded only once
+until another observation arrives. CSV fields, timestamps, averaging,
+pressure control and calibration algorithms are unchanged. The full stream
+remains a GUI-tick-level record of the latest available sensor pair, not a
+lossless recording of every device frame.
+
+Regression tests force identical host timestamps, including a history reset
+and stale-to-fresh transition, so this Windows-reported failure can be
+reproduced independently of the operating system clock.
+
+## v15: calibration and distance-sweep corrections
+
+Extract the tester ZIP over the root of an existing complete POC checkout
+with prior updates applied. No runtime D-to-P curves are installed.
+
+* Test parameters → Sweeps: Start defaults to 10 mm, End to Auto (0).
+  Choose 10–30 mm for a short low-range test, or identical start and end
+  for one point. The effective upper limit is the smaller of the selected
+  data range and the contact ceiling less another margin (at least 1 mm).
+  The fourth target also reserves this extra space below the ceiling.
+* From parked, load pressure_steps.csv for the same setup and payload.
+  The default uses only confirmed points. Where initial stable level_result
+  rows survived a later drift or failed recording, the loader can offer
+  them as provisional interpolation points. **No** keeps confirmed-only
+  limits. **Yes** may extend the sweep; provisional estimates are not
+  verified heights. At least two confirmed points are still required.
+  The source in the event log indicates provisional use. No auto-motion
+  occurs at import. A partial in-session test can also supply two or more
+  qualified points after return to parked. To recover provisional points,
+  save and reload the event CSV.
+* Initial levelling and final manual observations are separate. A changed
+  measurement requiring recheck is saved as manual_drift, not an anchor.
+  Check manual entries before recording again. Skip records current stable
+  sensor data without manual heights. No automatic trim during measurement.
+* Lower-range estimates exclude the second ascent. The two tilt probes
+  are used for a trim before lift corrections can discard their response.
+  The controller bounds the local pressure slope, adapts to measured lift
+  response and carries half of a successful correction to the next point
+  in the same direction, capped by Max trim step and Max trim.
+* On a failed distance point, inspect the displayed errors and Save test
+  CSVs. The existing limits still stop the test. No automatic restart.
+  Simulation and replay cannot establish the actual achievable accuracy.
+
+## v14: encoder range check
+
+In **Pressure Control → Pressure**, arm from the verified parked position
+and select **Range check**. The test ramps equal pressures on all six channels
+(no sweep ratios or levelling correction) using the existing upper-range
+discovery slew, pressure step, ceiling, expected endpoint, endpoint band,
+plateau threshold and dwell/settling settings. It checks for a settled plateau
+at successively higher pressures, or stops at the pressure ceiling if the
+endpoint cannot be established. The existing measurement, inclination and
+anticipated-range checks still apply.
+
+The last observed endpoint height, pressure and reason remain visible while
+the test returns to zero pressure and after it finishes; the tester stays
+armed. The encoder must indicate a stable parked datum before automatic
+completion. Hold / abort and Return to parked position operate as usual.
+An early plateau or pressure ceiling does not establish the sensor endpoint;
+even a near-end plateau can be platform equilibrium rather than loss of
+contact. Confirm the measuring rig permits the follower to disengage freely.
+The range result is informational: it does not change the configured travel
+limits, pressure mapping or saved/loaded calibration.
+
+Use **Save test CSVs** to retain the trace and endpoint. The existing CSV
+schema is unchanged; range-check rows have pressure_mode=range, with the
+endpoint in the scout_end event and return in the final event. They are not
+four-point calibration anchors.
+
+## v13: Pressure Control workflow (UI-only)
+
+Pressure Control has three subtabs, all operating on the same armed controller:
+- **Pressure** — manual valve targets and pressure-sweep ratios; apply manual
+  pressures or start a pressure sweep.
+- **4-point calibration** — start or continue levelling; view the four targets,
+  measured lifts and whether results are awaiting recording or recorded; enter
+  manual floor-to-top heights or skip manual measurements.
+- **Distance sweep** — load a saved calibration CSV or use the current
+  four-point test; see the available anchors, source, range, step settings,
+  progress, adjustment count and height error; start a levelled distance sweep.
+
+The Festo endpoint, payload, Arm / Disarm, status, live lift/angles/level
+spread, last-sent pressures and optional readback are common to all three.
+Save test CSVs, Hold / abort and Return to parked position also remain
+visible on every subtab. Changing subtab does not start, stop or change a
+test. The original overall progress colouring remains in place.
+
+**Test parameters** is now divided into General, Levelling and Sweeps tabs.
+Existing settings, bounds, defaults and storage keys remain unchanged.
+The distance range remains 10 mm to the highest qualifying height; the
+displayed range is not editable in this UI revision. No pressure-control,
+calibration, safety-guard or CSV schema changes in v13; v12 files and saved
+calibration CSVs remain compatible under the original validation rules.
+
+## v12: quicker sensor startup (UI-only)
+
+With a successfully loaded settings file containing both serial sensor ports,
+the physical tester opens a sensor startup dialog automatically. Click
+**Connect both sensors**, wait for fresh, stationary data, confirm the parked
+position and click **Zero both sensors**. The displayed encoder position and
+mapped roll/pitch switch to lift and relative angles after zeroing.
+Connection failures appear by sensor; retrying connects only missing ports.
+**Continue to tester** opens Pressure Control in live mode or Capture in
+measurement-only mode when both datums are ready; otherwise it opens Setup.
+The dialog can also be dismissed with its close button. Setup and the
+individual connection/zero controls remain available. No startup dialog in
+twin mode, TCP encoder mode or without both saved serial ports.
+
+The dialog reuses the existing connection, freshness and zeroing routines.
+It does not arm or change pressure control. The window version is now 12.0.0
+(previous v10/v11 releases incorrectly retained 9.0.0).
+
+## v11: calibration file picker
+
+**Load calibration CSV…** now opens Qt's non-native file chooser, parented
+to the main tester window, instead of the Windows-native picker. It starts
+in the last selected CSV folder or the most recently saved test folder
+during this session. Successful loads show the anchor count and range in
+bold green. Cancelling or a dialog/import error reports the outcome;
+errors also display a message box. A failed or cancelled selection does
+not replace the previously loaded calibration. The loading and motion
+algorithms are otherwise unchanged.
+
+## v10: load saved calibration for distance sweeps
+
+On the Pressure Control tab, **Load calibration CSV…** accepts an earlier
+`pressure_steps.csv` (including a partial test). There is no need to repeat
+the four-point test or stay armed between sessions.
+
+1. Set Payload to the actual test load and check Setup and Test parameters.
+2. Load the saved `pressure_steps.csv` while disarmed, or while armed and
+   idle at zero pressure. The file is read without requesting motion.
+3. The status shows the number of usable anchors and usable distance range.
+   Hover for the filename and run ID. The latest recorded four-point run
+   in the file is used; different runs are never combined.
+4. Arm if necessary, confirm parked position, and start the levelled
+   distance sweep as before.
+
+Two distinct, stable, qualified (preferred/acceptable) recorded heights
+are sufficient. Missing manual readings are allowed. The sweep stops at
+the highest qualified height within recorded/current contact limits, not
+the intended fourth height. The low discovery data is reused for the
+low-height seeds; if absent, a rough parked-zero to first-anchor seed is
+used and the existing feedback still checks actual height. There is no
+extrapolation beyond the upper anchor.
+
+The selected calibration is rechecked when arming again, including payload,
+sensor source (physical/twin), FL encoder channel/sign, axis mapping,
+recorded geometry if available, level-reference angles and pressure bounds.
+The operator must confirm the physical setup is unchanged; loading is not
+proof that it is. A new four-point test clears the loaded selection;
+a distance-test fault invalidates it. Reload explicitly if appropriate.
+The CSV output includes `calibration_source` (folder/file/run) alongside
+`calibration_run` to distinguish imported values from in-session results.
+No POC, pressure-sweep or levelling algorithm changes.
+
+## v9: highest point approaches from below and backs off only
+
+Point 4 has a separate height-control sequence. It makes one initial
+pressure seek to the nominal highest target, stopping further increases
+when the live FL encoder indicates the target. If it overshoots into
+the contact margin (or a settled reading is above the nominal target
+plus 1 mm), it reduces all six pressures from the *last transmitted*
+vector in the configured pressure-step increments. Each downward
+step settles before another is requested. The settled reading must
+be below the contact margin, with at least 0.5 mm extra headroom, and
+above the previous measured anchor by more than 0.5 mm. This is
+evidence of return to the usable encoder range, not independent proof
+of physical contact.
+
+If the seek undershoots, accept that lower valid settled height rather
+than increasing common pressure to chase the original target. After
+the downward recovery, fix FL pressure and level with the other five
+muscles using the usual bounded differential trims. If trimming
+raises the reading back out of range, interrupt the trim, step down
+again and re-establish the levelling base. The FL pressure never
+increases after the initial seek. The original nominal target and
+actual measured height are saved separately; the lowered measured
+height is the calibration anchor.
+
+The recovery is bounded to 12 downward increments (normally 100 mbar
+each), the nonnegative pressure floor and the existing sensor freshness,
+tilt, settle and anticipated range checks. If no distinct in-range
+height can be established, stop and save the previous points with
+**Save test CSVs…**. Automatic descent is permitted only while actively
+seeking or levelling, never while waiting for manual measurements or
+after Hold/abort. The distance sweep uses the actual qualified upper
+anchor, not the original target. No changes to levels 1–3, distance
+control, or pressure-sweep algorithms.
+
+## v8: save incomplete tests directly
+
+On Pressure Control, **Save test CSVs…** is enabled when a recording
+exists and the test is held, faulted, awaiting manual measurements or
+continuation, completed, idle or disarmed. It is disabled during
+automatic movement and settling. To save a partial run, press
+**Hold / abort test**, then **Save test CSVs…**, and select a local
+destination folder. Both available CSVs (`full.csv` and
+`pressure_steps.csv`) are copied into a dated session subfolder.
+Repeated saves create separate subfolders, not overwritten copies.
+The app confirms the exact path. The recovery log stays open and
+unchanged while armed; the copy is a snapshot as of the save.
+The original pressure commands, test state and calibration are not
+changed by saving. A normal Disarm now opens Review & Save automatically.
+Saving or holding does not make the platform physically safe.
+
+Existing recovery files can also be copied directly in File Explorer;
+the default live recovery root is
+`%USERPROFILE%\.platform_measurement_tester_recovery`. Custom config
+paths have a corresponding recovery folder beside the config.
+
+## v7: prominent four-point levelling progress
+
+The existing Level x/4 progress text is now bold orange while discovering,
+moving, settling or levelling. It becomes bold green when a preferred
+(±0.1°) or acceptable (±0.2°) result is ready for manual measurements,
+and red for an unsuccessful result or test fault. The result colour
+remains after recording until the next movement or return to parked.
+Colour indicates test/result status, not a safety or access signal.
+The pressure controller, criteria, workflow and CSV format are unchanged.
+
+## v6: historical four-point levelling without a preliminary full sweep (superseded by v18)
+
+The first 20 mm levelling and manual measurement now happen **before**
+upper-range discovery. Set **Discovery slew (mbar/s)** in Test parameters
+(default 100; limited by the ordinary command slew). This is a separate
+controlled pressure ramp, not a height-rate setting. The pressure step
+still determines ramp logging intervals and settled endpoint-check
+increments. There is no minimum dwell between intermediate ramp increments;
+the low target, suspected plateaus, endpoint checks, actual test positions
+and levelling corrections must still settle. The low target is detected
+from live encoder readings; the final height may differ after settling/trim.
+
+After recording point 1, select **Continue — find upper range** and confirm.
+The tester retains its differential pressures, discovers the endpoint,
+then reduces pressure directly to point 2 and checks encoder recontact.
+Points 2–4 are then measured and levelled, carrying the preceding trim
+forward as the starting vector. There is no intermediate parked return.
+As before, moving/disengaged readings are not qualified calibration points.
+The final parked return and distance sweep remain unchanged.
+
+## Full-range levelled distance sweep (introduced in v5)
 
 **Purpose:** collect measured pressure-versus-height and inclination data to
 recalibrate the ground-loading platform across the usable instrument travel,
@@ -34,8 +615,9 @@ calibration evidence; it does not change POC or generate production D-to-P table
    heights at all four points. The app retains each qualified settled
    six-channel pressure vector and its measured FL lift.
 3. At the end of the four-point test, click **Return to parked position**.
-   Stay armed with the same payload, instrument geometry and datums.
-   Wait for idle and confirm the parked position.
+   Stay armed for immediate use, or save the CSV and load it in a later
+   session using **Load calibration CSV…**. Wait for idle and confirm the
+   parked position.
 4. Press **Start levelled distance sweep** and confirm. It automatically
    steps 10, 15, 20, 25, 30 mm; every 10 mm to 100 mm; then every 10 mm
    to the highest qualified measured lift (also limited by the contact
@@ -55,15 +637,20 @@ calibration evidence; it does not change POC or generate production D-to-P table
 
 ### How the distance sweep works
 
-- A completed four-point test must yield at least two qualified (preferred
-  or acceptable) anchor results in the **same armed session**. Seeds are
+- At least two distinct qualified (preferred or acceptable) anchor results
+  are needed, from an in-session test or a loaded saved CSV
+  (including an incomplete test). Seeds are
   interpolated piecewise between measured heights. For 10/15 mm below the
-  first nominal 20 mm anchor, the ascending scout supplies the common
-  pressure and differential corrections are tapered toward parked zero.
-  This is an initial seed, not a verified calibration extrapolation. If
-  the highest anchor failed, the sweep ends at the highest qualified one,
-  not the unverified range. Calibration is not carried across disarm,
-  payload changes, a new four-point test, or a distance-test fault.
+  first nominal 20 mm anchor, the ascending discovery checkpoints
+  supply approximate common-pressure seeds ending at the measured first
+  point, and differential corrections are tapered toward parked zero.
+  Intermediate ramp values are provisional, not stationary calibration
+  measurements. The distance-sweep feedback verifies and corrects the
+  seeds; no calibration accuracy is inferred from the ramp itself. If
+  the highest anchor failed, by default the sweep ends at or below the highest qualified one,
+  not the unverified range. A saved calibration can be loaded across disarm
+  or app restarts with the same actual payload/setup. A new four-point
+  test or distance-test fault invalidates the active calibration.
 - For each settled point, verify FL height and the estimated level spread
   (max-min lift differences at FL, FR, RC relative to the IMU target).
   The defaults are 1 mm height target, 2 mm estimated level spread.
@@ -82,7 +669,7 @@ calibration evidence; it does not change POC or generate production D-to-P table
   0.2 degrees at the end of bounded correction attempts. The ordinary
   sensor/contact/pressure faults still stop the sequence. The four-point
   qualification uses its existing 0.1/0.2-degree thresholds.
-- No point above the qualified range is commanded from this calibration.
+- No extrapolation above the selected range (including explicitly accepted provisional estimates).
   The program does not infer all six DOFs or create production D-to-P curves.
   Measured lift and IMU angles can later be mapped to actuator contraction
   with the platform kinematic model and explicit assumptions about
@@ -114,13 +701,13 @@ pressure table is changed by this release.
 
 ### Installation (Windows)
 
-Extract `Platform_Measurement_Tester_v5.zip` into the existing POC repository
-root, replacing the v4 files under `tools/platform_measurement_tester/`.
+Extract `Platform_Measurement_Tester_v9.zip` into the existing POC repository
+root, replacing the v8 files under `tools/platform_measurement_tester/`.
 This is a full package, not a delta. For measurement-only use, it can also be
 extracted into an empty directory. Live operation requires an existing
 complete POC checkout with prior updates applied, including Pose Sender's
 `output/fstlib/pose_sender_logic.py` and `easyip.py`. Existing tester settings
-are compatible and no additional Python dependencies are required beyond POC
+are compatible (the new discovery-slew parameter has a default) and no additional Python dependencies are required beyond POC
 and v2 dependencies. From the extraction root:
 
 ```powershell
@@ -209,16 +796,16 @@ for workflow testing only.
    to floor.
 4. Start **pressure sweep**. The first-run twin parameters use one cycle,
    250 mbar steps, 0.5 s averaging, 1 s dwell, 10 s settling timeout and
-   6000 mbar/s command slew so a rehearsal finishes quickly. These are twin
+   6000 mbar/s command slew and 500 mbar/s discovery slew so a rehearsal
+   finishes quickly. These are twin
    settings, not recommendations for live operation. The ordinary limits
    and contact guard still apply. Wait for the sweep to finish at zero.
-5. Start **4-point levelling**. Wait for the endpoint scout and return to
-   the parked position, then click **Confirm parked position / continue**. For each
-   settled point use **Fill simulated manual heights**, optionally edit the
-   example values, click **Record manual measurements**, and then continue.
-   The generated manual top heights include the configured plate and parked
-   contact offsets, plus geometry-derived estimates if geometry is entered.
-   Without geometry, the three heights are identical examples.
+5. Start **4-point levelling**. The tester discovers onset and upper
+   range, returns to parked and automatically approaches about 20 mm.
+   For each settled point use **Fill simulated manual heights**, optionally
+   edit the example values, click **Record manual measurements**, and then
+   **Continue to next height** for the first three points. The generated
+   manual top heights include configured plate and parked contact offsets.
 6. After the fourth point, click **Return to parked position**, wait for zero
    pressure and idle. **Start levelled distance sweep** now becomes available
    when at least two anchors qualified. Run the automatic up/down sweep.
@@ -389,7 +976,7 @@ limited to level data.
    independently verified rigid fixture/height reference or additional
    encoders. Sequential comparisons contain platform repeatability error.
 
-These independent measurement checks remain available in v5. Live pressure
+These independent measurement checks remain available in v6. Live pressure
 levelling and sweeps are described below; DtoP curve editing and dynamic
 validation are not part of this release.
 
@@ -528,8 +1115,8 @@ Software Hold/Disarm is not an E-stop and does not vent the valves.
 3. Switch to Pressure Control. Set target IP and **actual payload (kg)**.
    Check all settings in **Test parameters…**. Defaults are a starting
    proposal, not verified limits: ceiling 6000 mbar per valve, pressure step
-   100 mbar, five cycles, controlled slew 300 mbar/s, 5 s minimum dwell,
-   45 s settling timeout. Set the commissioning ceiling/bounds appropriate
+   100 mbar, five cycles, controlled slew 300 mbar/s, discovery slew
+   100 mbar/s, 5 s minimum dwell, 45 s settling timeout. Set the commissioning ceiling/bounds appropriate
    to your actual platform. The minimum dwell must be at least the averaging
    window. Stability remains the v2 criteria (0.2 mm / 0.05° over the
    configured window). The tilt bound (default 5° relative to level target)
@@ -567,33 +1154,28 @@ the fault. Use the independent hardware procedure if necessary.
 The encoder is nearest valve 5 (FL), reset by the parked software datum and
 inverted. There is no pose/kinematic controller in this test.
 
-1. From confirmed parked zero, press **Start 4-point levelling**. A
-   preliminary equal-pressure ascending scout steps from zero, waiting for
-   stability at every step. A near-end plateau is a new pressure with
-   settled height change within the configurable 0.2 mm band, near the
-   anticipated endpoint (default 205 mm based on the earlier run, band
-   10 mm). The finger loses contact at its mechanical endpoint rather
-   than exerting a platform stop. The app stops increasing at the first
-   near-end plateau or after two successive flat steps above initial lift
-   elsewhere. An early plateau is marked ambiguous; a pressure ceiling
-   reached first is also identified, not claimed as a confirmed endpoint.
-2. The plateau reading is recorded, but is not a reliable height once the
-   finger disengages. The highest levelling target is the highest
-   observed scout height below (plateau/ceiling height minus configurable
-   contact margin, default 5 mm, plus 0.5 mm additional headroom).
-   This may be several mm below the nominal 200 mm upper test height,
-   depending on the pressure increment and response. The margin is for
-   measurement validity, not protection of the finger. The four nominal
-   targets are the low height (default 20 mm), two evenly spaced
-   intermediates, and this highest in-range target. If insufficient range
-   is measured, stop and inspect rather than extrapolate.
-3. The scout commands a controlled return to zero. Wait for the stable
-   parked encoder reading and use **Confirm parked position / continue** only
-   after confirming the platform is at the parked position. The datum is retained.
-4. Approach each target using the measured ascending scout lookup and
-   small pressure refinements (suspend if still more than 5 mm from target).
-   Target heights are approximate; actual
-   settled height is recorded. In levelling, freeze the FL pressure and
+1. From confirmed parked zero, press **Start 4-point levelling** and
+   confirm the full discovery/return/first-height operation. Ramp equal
+   pressures and record first lift onset, settled low-range and intermediate
+   checkpoints. Use the configured fast travel slew between checkpoints
+   and the slower discovery slew near the upper range.
+2. Confirm a settled plateau (default change within 0.2 mm) at distinct
+   pressures, or record the configured pressure ceiling. A plateau may
+   be loss of encoder contact or equilibrium; an unexpectedly early
+   plateau or pressure ceiling is not evidence of a verified endpoint.
+3. Reserve the contact margin and further approach margin below the
+   smaller of the observed endpoint and expected end. Divide the interval
+   from configured low target to this upper target into thirds. Return to
+   zero and require fresh stationary parked readings before starting
+   the first level. No extra intermediate operator confirmation is required.
+4. Approach levels 1–3 using settled discovery lookup and previously
+   measured differential pressures; use fast bulk motion and slower
+   final approach. Refine common pressure if necessary (suspend if still
+   more than 5 mm from target).
+   For level 4, use the v9 initial seek and downward-only recovery
+   described above, accepting a distinctly higher but possibly lower
+   than nominal valid settled reading. Actual settled lift is recorded. For all four points, freeze the FL
+   pressure during inclination levelling and
    probe two bounded coordinated patterns of the other five pressures,
    one roll-like and one pitch-like. The patterns use the verified
    ground-loading CAD channel order. They identify the measured local
@@ -632,13 +1214,16 @@ inverted. There is no pose/kinematic controller in this test.
 7. Press **Record manual measurements** (or explicitly Skip) to record
    the point without initiating movement. Recheck readings if the platform
    has changed since the settled result; the app will require a second
-   record click. For levels 1–3, separately press **Continue to next height**
-   and confirm the area and measuring equipment are clear. The fourth
-   result leaves the platform held. Return to parked position, verify parked position, then
-   disarm. Repeat for each payload.
+   record click. After levels 1–3, press **Continue to next height**. Confirm
+   the area and measuring equipment are clear at each prompt. The fourth
+   result leaves the platform held. Return to parked position, verify
+   parked position, and either stay armed for the distance sweep or save
+   the CSV for later use via **Load calibration CSV…**. Repeat for each payload.
 
-The scout and level probes are logged separately, including initial and
-final pressure vectors and measured attitude. Use the four rows
+The ramp, observed onset, settled scout checks, endpoint, verified parked
+return and level probes are logged separately. Ramp rows (`kind=scout_ramp`) are explicitly
+provisional and marked unstable; use them only as initial height lookup
+seeds. They include the measured attitude and last transmitted vector. Use the four rows
 `kind=level` in `pressure_steps.csv` for pressure balancing analysis.
 Use only qualified, in-range, stationary results for interpolation; the
 actual final FL height may differ from the requested level because the
@@ -674,7 +1259,9 @@ endpoint; update it from the scout result after disarming.
   sent pressure at sampling time; timing is host-observed, not a
   valve readback guarantee.
 - `pressure_steps.csv`: separate recoverable event rows, including
-  scout, endpoint, approach, trim, preliminary level result, final
+  provisional scout_ramp, scout_onset, scout_peak, scout_recontact, scout_end,
+  scout_parked, approach (older captures also contain settled scout/scout_min),
+  highest_backoff, highest_approach, trim, preliminary level result, final
   `level`, pressure_step, manual, fault and return. Each level includes
   initial/final command vector, initial and final readings, requested
   height, measured height, manual top/contact/lift readings, differences,
@@ -700,28 +1287,25 @@ checksum, negative data), geometry/signs and nonlevel datum, sample freshness,
 validation thresholds, a mocked serial transport, TCP loopback and a synthetic Qt UI capture/check
 workflow. The Qt test skips if PyQt5 is unavailable.
 
-### Changes relative to v4 (all paths inside ZIP)
+### Changes relative to v8 (all paths inside ZIP)
 
 Under `tools/platform_measurement_tester/`:
 
 Changed:
-- `app.py` — prefilled geometry, parked-position terminology, live span.
-- `pressure.py` — calibration anchors, bounded up/down distance sequence.
-- `pressure_ui.py` — distance controls, progress, analysis columns, terminology.
-- `measurement.py` — parked-position wording.
-- `simulated_sensors.py` — parked-position wording.
-- `__init__.py` — version 5.0.0.
-- `README.md` — procedures and CSV analysis.
-- `tests/test_twin.py` — complete offline workflow including distance sweep.
+- `pressure.py` — highest-point seek, bounded downward-only recontact,
+  restart trim from reduced FL pressure and record actual upper anchor.
+- `__init__.py` — version 9.0.0.
+- `README.md` — updated highest-point procedure and limits.
+- `tests/test_pressure.py` — 193/206 overshoot, initial undershoot,
+  trim recontact, bounded stuck plateau, and fault/duplicate-anchor checks.
 
-New:
-- `distance.py` — bounded target generation and calibration interpolation.
-- `tests/test_distance.py` — interpolation, hysteresis, guard and geometry tests.
+New: none. Deleted: none.
 
 All other files are unchanged. The full ZIP may replace the tester folder
 without changing POC production code. No additional packages required.
 
-Automated tests run offscreen with PyQt5. Existing serial/TCP decoders,
+51 automated tests passed offscreen with PyQt5, including the complete
+new four-point and distance-sweep workflow and a synthetic delayed-response test. Existing serial/TCP decoders,
 calculation and reference-check tests remain. Pure sequence tests model
 a saturating follower and coupled inclination response; the mock GUI
 test confirms output despite missing pressure readback, no command on

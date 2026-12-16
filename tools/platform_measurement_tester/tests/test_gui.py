@@ -22,6 +22,125 @@ class GuiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app=QApplication.instance() or QApplication([])
 
+    def test_pressure_parameter_groups_preserve_configuration(self):
+        from dataclasses import fields
+        from tools.platform_measurement_tester.pressure import Settings
+        with tempfile.TemporaryDirectory() as d:
+            config=Path(d)/"config.json"
+            w=Tester(config,live=True);w.timer.stop()
+            try:
+                p=w.pressure
+                self.assertIn("QTabBar::tab:selected",w.styleSheet())
+                self.assertIn("font-weight: bold",w.styleSheet())
+                self.assertEqual([p.config_tabs.tabText(i) for i in range(3)],
+                                 ["General","Levelling","Sweeps"])
+                self.assertEqual(set(p.inputs),{f.name for f in fields(Settings)}-{"payload","ratios"})
+                for key,index,value in (("step",0,120),("target_roll",1,0.15),
+                                        ("distance_low_step",2,4)):
+                    self.assertTrue(p.config_tabs.widget(index).isAncestorOf(p.inputs[key]))
+                    p.inputs[key].setValue(value)
+                self.assertIn("120 mbar",p.config_summary.text())
+                self.assertIn("4 mm (10–30)",p.distance_settings_label.text())
+                expected=p.get_config()
+                w._save_config()
+            finally:w.close()
+            w=Tester(config,live=True);w.timer.stop()
+            try:self.assertEqual(w.pressure.get_config(),expected)
+            finally:w.close()
+
+    def test_startup_dialog_connect_retry_zero_and_continue(self):
+        class Stream:
+            def read(self):return b""
+            def close(self):pass
+        with tempfile.TemporaryDirectory() as d:
+            config=Path(d)/"config.json"
+            config.write_text('{"transport":"Serial","encoder_port":"COM5","imu_port":"COM6","invert":true,"window_s":0.5}')
+            w=Tester(config,live=True);w.timer.stop()
+            try:
+                w.show()
+                dlg=w.open_startup_sensor_dialog()
+                self.assertIsNotNone(dlg)
+                self.assertTrue(dlg.isVisible())
+                self.assertIsNone(w.enc)
+                self.assertIsNone(w.imu)
+                self.assertFalse(dlg.zero_btn.isEnabled())
+                encoder,imu=Stream(),Stream()
+                with patch("tools.platform_measurement_tester.app.SerialInput",
+                           side_effect=[encoder,OSError("IMU unavailable"),imu]) as connect:
+                    dlg.connect_btn.click()
+                    self.assertIs(w.enc,encoder)
+                    self.assertIsNone(w.imu)
+                    self.assertIn("IMU unavailable",dlg.imu_status.text())
+                    self.assertTrue(dlg.connect_btn.isEnabled())
+                    dlg.connect_btn.click()
+                    self.assertIs(w.enc,encoder)
+                    self.assertIs(w.imu,imu)
+                    self.assertEqual([c.args[0] for c in connect.call_args_list],["COM5","COM6","COM6"])
+                self.assertFalse(dlg.connect_btn.isEnabled())
+                # No fresh observations: cannot zero.
+                dlg.zero_btn.click()
+                self.assertIsNone(w.ezero)
+                self.assertIsNone(w.azero)
+                self.assertIn("fresh",dlg.message.text())
+                # Stable synthetic samples, with deliberately nonzero raw readings.
+                now=time.monotonic()
+                for i in range(15):
+                    t=now-.70+i*.05
+                    w.eh.add(t,EncoderFrame((123,0,0,0,0,0),i*50))
+                    w.ah.add(t,(6.,-11.,0.))
+                w._tick()
+                self.assertEqual(dlg.height.text(),"-123.00")
+                self.assertIn("ready to zero",dlg.datum_status.text())
+                dlg.zero_btn.click()
+                self.assertEqual(w.ezero,123.)
+                self.assertIsNotNone(w.azero)
+                self.assertAlmostEqual(float(dlg.height.text()),0.)
+                self.assertAlmostEqual(float(dlg.roll.text()),0.)
+                self.assertAlmostEqual(float(dlg.pitch.text()),0.)
+                self.assertIn("datums established",dlg.datum_status.text())
+                # Offset remains applied to new readings, not just at the zero click.
+                now=time.monotonic()
+                w.eh.add(now,EncoderFrame((108,0,0,0,0,0),1000))
+                w.ah.add(now,(6.1,-11.,0.))
+                w._tick()
+                self.assertEqual(dlg.height.text(),"+15.00")
+                self.assertNotEqual(float(dlg.roll.text()),0.)
+                # Restore a stable parked window before continuing.
+                w.eh.clear();w.ah.clear()
+                now=time.monotonic()
+                for i in range(15):
+                    t=now-.70+i*.05
+                    w.eh.add(t,EncoderFrame((123,0,0,0,0,0),1000+i*50))
+                    w.ah.add(t,(6.,-11.,0.))
+                w._tick()
+                dlg.continue_btn.click()
+                self.assertFalse(dlg.isVisible())
+                self.assertEqual(w.tabs.currentIndex(),2)
+                self.assertFalse(w.pressure.armed)
+                self.assertIsNone(w.recording)
+            finally:w.close()
+
+    def test_startup_dialog_only_for_saved_serial_pair(self):
+        with tempfile.TemporaryDirectory() as d:
+            config=Path(d)/"config.json"
+            cases=[({},False,False),
+                   ({"encoder_port":"COM5"},False,False),
+                   ({"encoder_port":"COM5","imu_port":"COM6","transport":"TCP"},False,False),
+                   ({"encoder_port":"COM5","imu_port":"COM6"},True,False),
+                   ({"encoder_port":"COM5","imu_port":"COM6"},False,True)]
+            for settings,twin,expected in cases:
+                with self.subTest(settings=settings,twin=twin):
+                    import json
+                    config.write_text(json.dumps(settings))
+                    w=Tester(config,twin=twin);w.timer.stop()
+                    try:
+                        dlg=w.open_startup_sensor_dialog()
+                        self.assertEqual(dlg is not None,expected)
+                        if dlg:
+                            dlg.continue_btn.click()
+                            self.assertEqual(w.tabs.currentIndex(),0)
+                    finally:w.close()
+
     def test_reference_capture_check_stale_and_settings(self):
         with tempfile.TemporaryDirectory() as d:
             config=Path(d)/"config.json"
@@ -68,7 +187,10 @@ class GuiTests(unittest.TestCase):
             finally:
                 w2.close()
 
-    def test_inversion_fixed_width_recording_and_recovery(self):
+    @patch("time.monotonic", return_value=100.0)
+    def test_inversion_fixed_width_recording_and_recovery(self, clock):
+        # Force both readings to share a host timestamp, as can happen with
+        # a coarse clock or a synthetic feed. This must not lose a sample.
         with tempfile.TemporaryDirectory() as d:
             config=Path(d)/"config.json"
             w=Tester(config); w.timer.stop()
@@ -129,6 +251,47 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(w2.sessions[0].samples,2)
                 self.assertEqual(w2.sessions[0].snapshots,1)
             finally:w2.close()
+
+    @patch("time.monotonic", return_value=100.0)
+    def test_recording_distinguishes_frames_sharing_host_time(self, clock):
+        with tempfile.TemporaryDirectory() as d:
+            w=Tester(Path(d)/"config.json");w.timer.stop()
+            try:
+                enc=EncoderFrame((20,0,0,0,0,0),50)
+                angles=(0.,0.,0.)
+                w.eh.add(100.,enc)
+                w.ah.add(100.,angles)
+                w._log_toggle();w._tick()
+                rec=w.recording
+                self.assertEqual(rec.samples,1)
+                w._tick()  # GUI refresh without new data
+                self.assertEqual(rec.samples,1)
+                w.eh.add(100.,enc)  # new observation even with identical content
+                w._tick()
+                self.assertEqual(rec.samples,2)
+                w.ah.add(100.,angles)
+                w._tick()
+                self.assertEqual(rec.samples,3)
+                w.eh.clear();w.eh.add(100.,enc)
+                w._tick()
+                self.assertEqual(rec.samples,4)  # history reset must not reuse identity
+                clock.return_value=101.0
+                w._tick()  # both observations now stale
+                self.assertEqual(rec.samples,5)
+                w._tick()
+                self.assertEqual(rec.samples,5)
+                w.eh.add(101.,enc);w.ah.add(101.,angles)
+                w._tick()
+                self.assertEqual(rec.samples,6)
+                w._log_toggle()
+                with rec.stream_path.open(newline="") as f:
+                    rows=list(csv.DictReader(f))
+                self.assertEqual(len(rows),6)
+                self.assertTrue(all(float(r["encoder_host_s"])==100. for r in rows[:4]))
+                self.assertEqual(rows[4]["encoder_host_s"],"")
+                self.assertEqual(rows[4]["imu_host_s"],"")
+                self.assertEqual(float(rows[5]["encoder_host_s"]),101.)
+            finally:w.close()
 
     def test_stale_and_disconnect_recording(self):
         with tempfile.TemporaryDirectory() as d:

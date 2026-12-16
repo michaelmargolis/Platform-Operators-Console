@@ -92,9 +92,13 @@ class Recording:
         self.snapshots = len(self.read_snapshots())
         self.steps = len(self.read_steps())
 
-    def export(self, kind, target):
+    def export(self, kind, target, *, allow_active=False):
         if self.stream:
-            raise ValueError("Stop recording before exporting")
+            if not allow_active:
+                raise ValueError("Stop recording before exporting")
+            # This is a point-in-time copy, called in the GUI thread between
+            # timer callbacks. Do not close or interrupt the recovery log.
+            self.stream.flush()
         source = {"full": self.stream_path, "snapshots": self.snapshot_path, "steps":self.steps_path}[kind]
         target = Path(target).resolve()
         if not source.is_file():
@@ -112,3 +116,33 @@ class Recording:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         self.exported.add(kind)
+
+    def export_test_copy(self, destination):
+        """Copy available test CSVs to a new session folder, even mid-session.
+
+        Caller must ensure a paused/nonmoving test state and invoke this
+        synchronously on the recording's owning thread.
+        """
+        destination=Path(destination).resolve()
+        if destination.is_relative_to(self.directory.parent.resolve()):
+            raise ValueError("Choose an export location outside the recovery folder")
+        kinds=[(kind,path) for kind,path in (("full",self.stream_path),("steps",self.steps_path))
+               if path.is_file()]
+        if not kinds:
+            raise ValueError("No test CSVs recorded yet")
+        # Never overwrite a previous partial export.
+        for i in range(10000):
+            folder=destination/(self.directory.name+(f"_{i}" if i else ""))
+            try:
+                folder.mkdir()
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ValueError("Too many copies in the selected directory")
+        for kind,path in kinds:
+            try:
+                self.export(kind,folder/path.name,allow_active=True)
+            except (OSError,ValueError) as ex:
+                raise OSError(f"Copy incomplete in {folder}: {ex}; recovery originals retained") from ex
+        return folder

@@ -85,9 +85,13 @@ class Timed:
 class History:
     def __init__(self, maxlen=4096):
         self.data = deque(maxlen=maxlen)
+        # A host clock may give multiple distinct observations the same
+        # timestamp. Track their arrival identity separately from freshness.
+        self.sequence = 0
 
     def add(self, t, value):
         self.data.append(Timed(t, value))
+        self.sequence += 1
 
     def clear(self):
         self.data.clear()

@@ -13,6 +13,7 @@ from .recording import Recording
 from .pressure_ui import PressureTab, PRESSURE_FIELDS
 from .festo_link import FestoLink, OfflineTwinLink, TwinFestoLink, validate_twin_ip
 from .simulated_sensors import frames
+from .realistic_simulator import RealisticPlant, SCENARIOS
 from .distance import DEFAULT_POINTS, level_span
 
 from . import __version__
@@ -36,6 +37,7 @@ FIELDS = [
 FIELDS += PRESSURE_FIELDS + ["measurement_source", "output_mode", "test_endpoint"]
 DEFAULT_CONFIG = Path.home() / ".platform_measurement_tester.json"
 DEFAULT_TWIN_CONFIG = Path.home() / ".platform_measurement_tester_twin.json"
+DEFAULT_REALISTIC_CONFIG = Path.home() / ".platform_measurement_tester_realistic_twin.json"
 
 
 def utc():
@@ -46,18 +48,148 @@ def fmt(value, decimals=2):
     return "—" if value is None or value == "" else f"{value:.{decimals}f}"
 
 
+class StartupSensorsDialog(Q.QDialog):
+    """Convenience view of the existing sensor connections and software datums."""
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner=owner
+        self.setWindowTitle("Connect measurement sensors")
+        self.setModal(True)
+        self.setMinimumWidth(720)
+        layout=Q.QVBoxLayout(self)
+        guide=Q.QLabel("Connect both sensors. Confirm the platform is at the parked position before zeroing.")
+        guide.setWordWrap(True)
+        layout.addWidget(guide)
+        devices=Q.QHBoxLayout()
+        layout.addLayout(devices)
+        eg=Q.QGroupBox("Linear encoder")
+        ig=Q.QGroupBox("Inclinometer")
+        devices.addWidget(eg,1)
+        devices.addWidget(ig,1)
+        e=Q.QFormLayout(eg)
+        a=Q.QFormLayout(ig)
+        for form in (e,a):form.setRowWrapPolicy(Q.QFormLayout.DontWrapRows)
+        e.addRow(Q.QLabel(f"{owner.eport.currentText()} · {owner.ebaud.value()} baud"))
+        a.addRow(Q.QLabel(f"{owner.iport.currentText()} · {owner.ibaud.value()} baud"))
+        self.encoder_title=Q.QLabel("Corrected position (mm)")
+        self.encoder_title.setMinimumWidth(self.encoder_title.fontMetrics().horizontalAdvance("Corrected position (mm)")+4)
+        self.height=owner._readout(10,True)
+        self.roll=owner._readout(10,True)
+        self.pitch=owner._readout(10,True)
+        e.addRow(self.encoder_title,self.height)
+        a.addRow("Roll (°)",self.roll)
+        a.addRow("Pitch (°)",self.pitch)
+        self.encoder_status=Q.QLabel("Disconnected")
+        self.imu_status=Q.QLabel("Disconnected")
+        for form,label in ((e,self.encoder_status),(a,self.imu_status)):
+            label.setWordWrap(True)
+            label.setMinimumHeight(label.fontMetrics().height()*4+4)
+            form.addRow(label)
+        self.datum_status=Q.QLabel("Datums not set")
+        self.datum_status.setWordWrap(True)
+        layout.addWidget(self.datum_status)
+        self.message=Q.QLabel("")
+        self.message.setWordWrap(True)
+        self.message.setMinimumHeight(self.message.fontMetrics().height()*2)
+        layout.addWidget(self.message)
+        buttons=Q.QHBoxLayout()
+        layout.addLayout(buttons)
+        self.connect_btn=Q.QPushButton("Connect both sensors")
+        self.connect_btn.clicked.connect(self._connect_both)
+        self.zero_btn=Q.QPushButton("Zero both sensors")
+        self.zero_btn.clicked.connect(self._zero_both)
+        buttons.addWidget(self.connect_btn)
+        buttons.addWidget(self.zero_btn)
+        self.continue_btn=Q.QPushButton("Continue to tester")
+        self.continue_btn.clicked.connect(self._continue)
+        layout.addWidget(self.continue_btn)
+        self.continue_btn.setAutoDefault(False)
+        self.connect_btn.setAutoDefault(False)
+        self.zero_btn.setAutoDefault(False)
+        self.refresh()
+
+    def _connect_both(self):
+        o=self.owner
+        self.message.setText("Connecting sensors…")
+        # _connect toggles individual connections; only invoke it for a
+        # missing connection, so a successful port survives a retry.
+        if o.enc is None:o._connect("encoder")
+        if o.imu is None:o._connect("imu")
+        self.message.setText("Both ports opened. Wait for stable readings." if
+                             o.enc is not None and o.imu is not None else
+                             "Connection incomplete. See individual sensor status; retry or continue to Setup.")
+        self.refresh()
+
+    def _zero_both(self):
+        o=self.owner
+        # Reuse the existing synchronisation and stationary-window checks;
+        # never use a startup-specific (weaker) definition of zero.
+        o._zero(True,True)
+        self.message.setText(o.msg.text())
+        self.refresh()
+
+    def _continue(self):
+        o=self.owner
+        now=time.monotonic()
+        row=o._row(now,True)
+        ready=bool(o.enc is not None and o.imu is not None and
+                   o.ezero is not None and o.azero is not None and
+                   row["stable"])
+        # Full Setup remains available. A successful startup goes directly
+        # to the appropriate working tab, without arming the platform.
+        o.tabs.setCurrentIndex((2 if o.live else 1) if ready else 0)
+        self.accept()
+
+    def refresh(self, now=None, row=None, avg=None):
+        o=self.owner
+        now=time.monotonic() if now is None else now
+        row=o._row(now) if row is None else row
+        avg=o._row(now,True) if avg is None else avg
+        def signed(v,n):return "—" if v is None or v=="" else f"{v:+.{n}f}"
+        raw=row["encoder_raw_mm"]
+        h=row["encoder_height_mm"] if o.ezero is not None else (
+            raw*o._encoder_sign() if raw!="" else "")
+        r=row["roll_delta_deg"] if o.azero is not None else row["roll_deg"]
+        p=row["pitch_delta_deg"] if o.azero is not None else row["pitch_deg"]
+        self.encoder_title.setText("Lift (mm)" if o.ezero is not None else "Corrected position (mm)")
+        self.height.setText(signed(h,2))
+        self.roll.setText(signed(r,3))
+        self.pitch.setText(signed(p,3))
+        for label,kind,hist,parser,zero in (
+                (self.encoder_status,"encoder",o.eh,o.ep,o.ezero),
+                (self.imu_status,"imu",o.ah,o.ip,o.azero)):
+            status=o._status(kind,hist,parser,now)
+            label.setText(status+"\n"+("Zero established" if zero is not None else "Not zeroed"))
+            label.setStyleSheet("color:#16803c;" if hist.latest(now) and zero is not None
+                                else "color:#ad1e1e;" if o.last_error[kind] else "")
+        both=o.enc is not None and o.imu is not None
+        self.connect_btn.setEnabled(not both)
+        self.zero_btn.setEnabled(both)
+        zeroed=o.ezero is not None and o.azero is not None
+        stable=bool(avg["stable"] and both)
+        if stable:
+            msg="Both sensors stable — datums established" if zeroed else "Both sensors stable — ready to zero"
+        else:
+            msg="Waiting for fresh, stationary readings" if both else "Connect both sensors or continue to Setup"
+        self.datum_status.setText(msg)
+        self.datum_status.setStyleSheet("font-weight:bold;color:#16803c;" if stable else "color:#c45a00;")
+
+
 class Tester(Q.QWidget):
-    def __init__(self, config, live=False, link_factory=FestoLink, *, twin=False, twin_ip=None):
+    def __init__(self, config, live=False, link_factory=FestoLink, *, twin=False, twin_ip=None, realistic=None):
         super().__init__()
         self.config = Path(config)
         if (live and twin) or (twin_ip is not None and not twin):
             raise ValueError("Twin and live output are mutually exclusive")
+        if realistic is not None and (not twin or live or twin_ip is not None):
+            raise ValueError("Realistic simulator requires offline --twin; no live or EasyIP output")
+        self.realistic_plant = RealisticPlant(realistic) if realistic is not None else None
         self.twin = bool(twin)
         self.twin_ip = validate_twin_ip(twin_ip) if twin_ip is not None else None
         self.live=live or twin;self.link_factory=link_factory;self.pressure=None
         if twin:
             self.link_factory = TwinFestoLink if self.twin_ip else OfflineTwinLink
-        mode = ("TWIN — SIMULATED SENSORS" if twin else "LIVE pressure control" if live else "measurement only")
+        mode = ("REALISTIC OFFLINE SIMULATOR" if realistic is not None else "TWIN — SIMULATED SENSORS" if twin else "LIVE pressure control" if live else "measurement only")
         self.setWindowTitle(f"Platform Measurement Tester {__version__} — "+mode)
         self.resize(960, 850)
         self.enc = self.imu = None
@@ -76,6 +208,8 @@ class Tester(Q.QWidget):
         self.last_plot = 0.0
         self.last_log = None
         self.last_error = {"encoder": "", "imu": ""}
+        self.saved_sensor_ports=False
+        self.startup_dialog=None
         self._build()
         # User-provided distances; saved geometry, if present, overrides them.
         for pt,coords in DEFAULT_POINTS.items():
@@ -113,10 +247,17 @@ class Tester(Q.QWidget):
         if self.twin:
             self.twin_banner=Q.QLabel("TWIN TEST — SIMULATED ENCODER / IMU — " +
                 ("EasyIP emulator: "+self.twin_ip if self.twin_ip else "OFFLINE, NO NETWORK OUTPUT"))
+            if self.realistic_plant is not None:
+                self.twin_banner.setText("REALISTIC OFFLINE SIMULATOR — "+self.realistic_plant.scenario+" — NO NETWORK OUTPUT; fitted at 0 kg, other loads illustrative")
             self.twin_banner.setStyleSheet("background:#fff0bf;color:#523b00;font-weight:bold;padding:6px;")
             self.twin_banner.setWordWrap(True)
             outer.addWidget(self.twin_banner)
         self.tabs=Q.QTabWidget(); outer.addWidget(self.tabs,1)
+        self.setStyleSheet(
+            "QTabBar::tab { padding: 5px 12px; border: 1px solid #b9b9b9; "
+            "border-bottom: 2px solid #b9b9b9; background: #eaeaea; color: #222; }"
+            "QTabBar::tab:selected { font-weight: bold; color: #123f82; background: #dceaff; border-bottom: 2px solid #2869b1; }"
+        )
         setup=Q.QWidget(); capture=Q.QWidget(); review=Q.QWidget()
         self.tabs.addTab(setup,"Setup")
         self.tabs.addTab(capture,"Capture")
@@ -343,7 +484,7 @@ class Tester(Q.QWidget):
         return True
 
     def _settings(self):
-        return {"settings_mode":"twin" if self.twin else "physical",
+        return {"settings_mode":"realistic_twin" if self.realistic_plant else "twin" if self.twin else "physical",
                 "transport":self.transport.currentText(), "encoder_port":self.eport.currentText(),
                 "encoder_baud":self.ebaud.value(), "host":self.host.text(), "tcp_port":self.tport.value(),
                 "channel":self.ch.value(), "sign":str(self._encoder_sign()), "invert":self.invert.isChecked(), "imu_port":self.iport.currentText(),
@@ -364,8 +505,12 @@ class Tester(Q.QWidget):
             return
         try:
             d=json.loads(self.config.read_text(encoding="utf-8"))
-            if not self.twin and d.get("settings_mode")=="twin":
+            if not self.twin and d.get("settings_mode") in ("twin","realistic_twin"):
                 raise ValueError("Twin settings cannot be loaded for physical operation")
+            if self.realistic_plant and d.get("settings_mode")!="realistic_twin":
+                raise ValueError("Realistic simulator uses separate settings")
+            if self.twin and not self.realistic_plant and d.get("settings_mode")=="realistic_twin":
+                raise ValueError("Realistic simulator settings cannot be loaded in the simple twin")
             for w,k in ((self.transport,"transport"),(self.ref,"reference")):
                 if k in d: w.setCurrentText(str(d[k]))
             for w,k in ((self.eport,"encoder_port"),(self.iport,"imu_port")):
@@ -384,9 +529,23 @@ class Tester(Q.QWidget):
                     for w,val in zip(self.coord[p],coords): w.setText(str(val))
                 self._apply_geometry()
             self.pressure.load_config(d.get("pressure"))
+            # Do not mistake an enumerated default port for a saved setting.
+            self.saved_sensor_ports=(
+                not self.twin and self.transport.currentText()=="Serial" and
+                all(isinstance(d.get(k),str) and d[k].strip()
+                    for k in ("encoder_port","imu_port")))
             self._notice("Settings loaded (datums intentionally not restored).")
         except (OSError,ValueError,TypeError,KeyError) as ex:
             self._notice(f"Settings not fully loaded: {ex}")
+
+    def open_startup_sensor_dialog(self):
+        """Called once by the application entry point, after the main window is shown."""
+        if self.twin or not self.saved_sensor_ports or self.pressure.armed or self.recording:
+            return None
+        if self.startup_dialog is None:
+            self.startup_dialog=StartupSensorsDialog(self)
+        self.startup_dialog.open()
+        return self.startup_dialog
 
     def _setup_twin(self):
         # Keep simulated axes and reference consistent with the test plant.
@@ -395,9 +554,9 @@ class Tester(Q.QWidget):
         self.imap.setText("X,Y,Z")
         self._apply_mapping()
         self.pressure.ip.setText(self.twin_ip or "offline")
-        if not self.config.exists():
+        if not self.config.exists() and not self.realistic_plant:
             self.window.setValue(.5)
-            for k,v in {"step":250,"cycles":1,"dwell":1,"timeout":10,"slew":6000}.items():
+            for k,v in {"step":250,"cycles":1,"dwell":1,"timeout":10,"slew":6000,"travel_slew":6000,"discovery_slew":500}.items():
                 self.pressure.inputs[k].setValue(v)
         # Parked simulation starts with known zero datums and full history.
         self.ezero=0.
@@ -408,12 +567,18 @@ class Tester(Q.QWidget):
         self._notice("Simulated parked datums ready. No physical sensors connected.")
 
     def _simulated_sample(self,now):
-        enc, angle, accel, gyro = frames(self.pressure.sent, now, self.ch.value())
-        self.eh.add(now,enc)
-        self.ah.add(now,angle)
-        self.acc.add(now,accel)
-        self.gyro.add(now,gyro)
-        self.last_millis=enc.millis
+        if self.realistic_plant is not None:
+            self.realistic_plant.payload=self.pressure.payload.value()
+            enc,angle,accel,gyro=self.realistic_plant.frames(self.pressure.sent,now,self.ch.value())
+        else:
+            enc,angle,accel,gyro=frames(self.pressure.sent,now,self.ch.value())
+        if enc is not None:
+            self.eh.add(now,enc)
+            self.last_millis=enc.millis
+        if angle is not None:
+            self.ah.add(now,angle)
+            self.acc.add(now,accel)
+            self.gyro.add(now,gyro)
 
     def _connect(self,kind):
         if self.twin:
@@ -498,6 +663,8 @@ class Tester(Q.QWidget):
         self.save_full.setEnabled(not locked and selected is not None and selected.stream_path.is_file())
         self.save_snap.setEnabled(not locked and selected is not None and selected.snapshot_path.is_file())
         self.save_steps.setEnabled(not locked and selected is not None and selected.steps_path.is_file())
+        if self.pressure:
+            self.pressure._update_save_button()
 
     def _configure_encoder(self):
         try:
@@ -568,7 +735,7 @@ class Tester(Q.QWidget):
         row={k:"" for k in FIELDS}
         row.update(utc=utc(),case_id=self.case.text().strip(),reference=self.ref.currentText(),
                    measurement_source="simulated" if self.twin else "physical",
-                   output_mode=("twin_easyip" if self.twin_ip else "twin_offline") if self.twin else ("live" if self.live else "measurement_only"),
+                   output_mode=("realistic_simulator:"+self.realistic_plant.scenario if self.realistic_plant else "twin_easyip" if self.twin_ip else "twin_offline") if self.twin else ("live" if self.live else "measurement_only"),
                    test_endpoint=(self.twin_ip or "offline") if self.twin else (self.pressure.ip.text() if self.live else ""),
                    encoder_channel=self.ch.value(),encoder_sign=self._encoder_sign(),
                    axis_map=self.map_text,geometry=self._geometry_text())
@@ -647,6 +814,8 @@ class Tester(Q.QWidget):
         self.minimum.setText(signed(row["min_sampled_lift_mm"]))
         avg=self._row(now,True)
         self.stability.setText("Stable (both sensors)" if avg["stable"] else "Waiting / moving")
+        if self.startup_dialog is not None and self.startup_dialog.isVisible():
+            self.startup_dialog.refresh(now,row,avg)
         row.update(self.pressure.meta(now))
         if self.pressure.armed:
             c=self.pressure.controller
@@ -659,7 +828,11 @@ class Tester(Q.QWidget):
             lift=row.get("encoder_height_mm","")
             row["encoder_contact_status"]="unknown / stale" if lift=="" else "near limit / unverified" if lift>=self.pressure.controller.contact_ceiling else "within configured range"
         if self.recording:
-            stamp=(row["encoder_host_s"],row["imu_host_s"])
+            # Use arrival identities, not host timestamps: successive
+            # serial frames can have identical timestamps. Keep freshness
+            # checks and the CSV timestamps themselves unchanged.
+            stamp=(self.eh.sequence if row["encoder_host_s"]!="" else "",
+                   self.ah.sequence if row["imu_host_s"]!="" else "")
             # Include one blank row on loss of freshness; do not repeat stale samples.
             if stamp!=self.last_log and (stamp!=("","") or self.last_log is not None):
                 self.last_log=stamp; row["kind"]="stream"
@@ -867,16 +1040,22 @@ def main():
     mode.add_argument("--live",action="store_true",help="Enable ground-loading direct pressure output (explicit arm still required)")
     mode.add_argument("--twin",action="store_true",help="Simulate encoder/IMU; exercise pressure workflows without hardware")
     parser.add_argument("--twin-ip",help="Explicit EasyIP emulator IPv4 address; without this --twin is offline")
+    parser.add_argument("--realistic",action="store_true",help="Use the data-informed offline simulator, with real timing settings")
+    parser.add_argument("--scenario",choices=tuple(SCENARIOS),help="Realistic simulator scenario (default nominal)")
     args=parser.parse_args()
+    if (args.realistic or args.scenario is not None) and (not args.twin or args.live or args.twin_ip is not None):
+        parser.error("--realistic/--scenario requires offline --twin, without --twin-ip")
+    realistic=(args.scenario or "nominal") if (args.realistic or args.scenario is not None) else None
     if args.twin_ip is not None:
         if not args.twin:parser.error("--twin-ip requires --twin")
         try:args.twin_ip=validate_twin_ip(args.twin_ip)
         except ValueError as ex:parser.error(str(ex))
-    config=args.config or (DEFAULT_TWIN_CONFIG if args.twin else DEFAULT_CONFIG)
+    config=args.config or (DEFAULT_REALISTIC_CONFIG if realistic else DEFAULT_TWIN_CONFIG if args.twin else DEFAULT_CONFIG)
     if args.twin and args.config is not None:
-        config=config.with_name(config.stem+"_twin"+config.suffix)
+        config=config.with_name(config.stem+("_realistic_twin" if realistic else "_twin")+config.suffix)
     app=Q.QApplication(sys.argv[:1])
-    w=Tester(config,live=args.live,twin=args.twin,twin_ip=args.twin_ip)
+    w=Tester(config,live=args.live,twin=args.twin,twin_ip=args.twin_ip,realistic=realistic)
     if args.twin:w.tabs.setCurrentIndex(2)
     w.show()
+    w.open_startup_sensor_dialog()
     return app.exec_()
