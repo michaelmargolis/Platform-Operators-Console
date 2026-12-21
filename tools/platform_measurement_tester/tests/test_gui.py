@@ -48,6 +48,39 @@ class GuiTests(unittest.TestCase):
             try:self.assertEqual(w.pressure.get_config(),expected)
             finally:w.close()
 
+    def test_tab_width_reserves_bold_font_at_larger_text_size(self):
+        from PyQt5 import QtCore, QtGui
+        from tools.platform_measurement_tester.pressure_ui import BoldTabBar
+        with tempfile.TemporaryDirectory() as d:
+            w=Tester(Path(d)/"config.json",live=True);w.timer.stop()
+            try:
+                w.resize(1100,950);w.show()
+                w.tabs.setCurrentIndex(2)
+                w.pressure.config_dialog.show()
+                for tabs in (w.tabs,w.pressure.control_tabs,w.pressure.config_tabs):
+                    bar=tabs.tabBar()
+                    self.assertIsInstance(bar,BoldTabBar)
+                    self.assertEqual(bar.elideMode(),QtCore.Qt.ElideNone)
+                    self.assertTrue(bar.usesScrollButtons())
+                    original=QtGui.QFont(bar.font())
+                    for extra in (0,3):
+                        font=QtGui.QFont(original)
+                        font.setPointSizeF(original.pointSizeF()+extra)
+                        bar.setFont(font)
+                        for selected in range(tabs.count()):
+                            tabs.setCurrentIndex(selected)
+                            self.app.processEvents()
+                            bold=QtGui.QFont(bar.font());bold.setBold(True)
+                            metrics=QtGui.QFontMetrics(bold)
+                            for i in range(tabs.count()):
+                                width=metrics.size(QtCore.Qt.TextShowMnemonic,tabs.tabText(i)).width()
+                                self.assertGreaterEqual(bar.tabRect(i).width(),width+28,
+                                                        (tabs.tabText(i),selected,extra))
+                    bar.setFont(original)
+            finally:
+                w.pressure.config_dialog.close()
+                w.close()
+
     def test_startup_dialog_connect_retry_zero_and_continue(self):
         class Stream:
             def read(self):return b""

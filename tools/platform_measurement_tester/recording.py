@@ -7,6 +7,8 @@ import shutil
 import tempfile
 import uuid
 
+from .saved_runs import export_stem
+
 
 class Recording:
     def __init__(self, directory, fields):
@@ -117,6 +119,13 @@ class Recording:
                 os.unlink(tmp)
         self.exported.add(kind)
 
+    def export_name(self):
+        try:
+            return export_stem(self.directory.name, self.read_steps())
+        except (OSError, ValueError, csv.Error):
+            # Metadata must never prevent saving recovery data.
+            return self.directory.name
+
     def export_test_copy(self, destination):
         """Copy available test CSVs to a new session folder, even mid-session.
 
@@ -131,8 +140,9 @@ class Recording:
         if not kinds:
             raise ValueError("No test CSVs recorded yet")
         # Never overwrite a previous partial export.
+        name=self.export_name()
         for i in range(10000):
-            folder=destination/(self.directory.name+(f"_{i}" if i else ""))
+            folder=destination/(name+(f"_{i}" if i else ""))
             try:
                 folder.mkdir()
                 break

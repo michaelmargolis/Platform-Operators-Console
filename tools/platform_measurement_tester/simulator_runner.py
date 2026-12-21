@@ -105,6 +105,13 @@ class Harness:
         c.record_manual(self.now,self.live,self.avg,manual)
         self.collect()
 
+def regression_fixture(model,payload):
+    if payload==0:return model["test_fixture"]
+    if "loaded_fixture" in model and abs(payload-model["loaded_fixture"]["payload"])<1e-6:
+        return model["loaded_fixture"]
+    raise ValueError("Capture-seeded regression requires a measured fixture payload (0 or 83 kg)")
+
+
 def run_case(name,model,settings,limit_s=3600,window=2.):
     mode,scenario,end=CASES[name]
     cfg=replace(settings,distance_end=end if end is not None else settings.distance_end)
@@ -112,7 +119,7 @@ def run_case(name,model,settings,limit_s=3600,window=2.):
     h=Harness(cfg,scenario,model,window)
     c=h.controller
     if mode=="distance":
-        fixture=dict(model["test_fixture"])
+        fixture=dict(regression_fixture(model,cfg.payload))
         fixture["source"]="OFFLINE regression fixture: "+fixture["source"]
         c.use_calibration(fixture)
     if mode=="manual":c.manual((1500,)*6,h.now)
@@ -185,9 +192,15 @@ def run_case(name,model,settings,limit_s=3600,window=2.):
         passed=c.state=="done" and parked and bool(sweep_events)
     elif mode=="range":
         expected="endpoint classified; return to parked"
-        passed=c.state=="done" and parked and c.range_result is not None and h.contact_losses>0
-        if name=="contact":passed=passed and "early plateau" in c.end_reason
-        else:passed=passed and "near-end plateau" in c.end_reason
+        passed=c.state=="done" and parked and c.range_result is not None
+        if cfg.payload==0:
+            passed=passed and h.contact_losses>0
+            if name=="contact":passed=passed and "early plateau" in c.end_reason
+            else:passed=passed and "near-end plateau" in c.end_reason
+        else:
+            # The loaded physical run ended at the pressure ceiling rather
+            # than demonstrating encoder contact loss.
+            passed=passed and ("pressure ceiling" in c.end_reason or h.contact_losses>0)
     elif mode=="level":
         expected="four recorded and qualified anchors; return to parked"
         passed=len(levels)==4 and anchors==4 and parked
@@ -215,7 +228,7 @@ def run_case(name,model,settings,limit_s=3600,window=2.):
             "worst_level_span_mm":max((e["level_span_mm"] for e in points),default=None),
             "max_target_mm":max(c.targets,default=None),"worst_distance_adjustments":max((e.get("distance_adjustments",0) for e in points),default=None),
             "no_change_after_fault_or_hold":fault_held if fault_at is not None or abort_at is not None else None,
-            "manual_rechecks":record_errors,"fixture":model["fixture_source"]["file"] if mode=="distance" else None}
+            "manual_rechecks":record_errors,"payload_kg":cfg.payload,"fixture":(model["fixture_source"] if cfg.payload==0 else model["loaded_fixture_source"])["file"] if mode=="distance" else None}
     if points and not passed and statuses.count("acceptable") and c.state=="done":
         result["status"]+=f" {statuses.count('acceptable')} point(s) acceptable but not within preferred tolerance."
     if name=="calibrated-sweep" and not chain_started:result["status"]="Distance sweep not started: "+result["status"]
@@ -240,6 +253,7 @@ def main(argv=None):
     p.add_argument("--model",type=Path,default=MODEL_PATH)
     p.add_argument("--settings",type=Path,help="Optional JSON containing Settings fields (or tester pressure config)")
     p.add_argument("--limit-s",type=float,default=3600,help="Maximum virtual seconds per case")
+    p.add_argument("--payload",type=float,help="Override payload (0 or 83 kg for capture-seeded tests)")
     args=p.parse_args(argv)
     if not math.isfinite(args.limit_s) or args.limit_s<=0:p.error("Virtual time limit must be positive")
     cfg=Settings();window=2.
@@ -247,14 +261,17 @@ def main(argv=None):
         data=json.loads(args.settings.read_text(encoding="utf-8"))
         window=float(data.get("window_s",2.))
         cfg=Settings(**{k:v for k,v in data.get("pressure",data).items() if k in vars(cfg)})
+    if args.payload is not None:cfg=replace(cfg,payload=args.payload)
     cfg.validate()
     if not .5<=window<=10 or cfg.dwell<window:p.error("Window must be 0.5–10 s and no longer than dwell")
-    if cfg.payload!=0:p.error("Bundled regression fixture is valid only for 0 kg")
     model=load_model(args.model)
     model_hash=hashlib.sha256(args.model.read_bytes()).hexdigest()
     cases=list(CASES) if args.scenario=="all" else [args.scenario]
-    fixture=model["test_fixture"]
+    if args.scenario=="all" and cfg.payload!=0:cases.remove("holdout-offset")
+    if cfg.payload!=0 and "holdout-offset" in cases:p.error("Holdout offset scenario uses unloaded data only")
     if any(CASES[c][0]=="distance" for c in cases):
+        try:fixture=regression_fixture(model,cfg.payload)
+        except ValueError as exc:p.error(str(exc))
         if any(w>cfg.ceiling for _,words in fixture["seeds"] for w in words):
             p.error("Configured pressure ceiling is below regression fixture commands")
         if cfg.target_roll!=0 or cfg.target_pitch!=0:p.error("Bundled fixture uses zero roll/pitch target")

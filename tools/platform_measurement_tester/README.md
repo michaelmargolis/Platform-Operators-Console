@@ -1,14 +1,513 @@
-# Platform Measurement Tester v18.0.0
+# Platform Measurement Tester v27.0.0
+
+## V27 — scale readout and window sizing
+
+Extract this ZIP into the existing POC repository root, preserving
+`tools/platform_measurement_tester/`. Same dependencies and launch
+commands as V26. No XIAO firmware or calibration changes are required.
+
+* The main tab panel scrolls when its natural minimum size exceeds the
+  available window. The top-level window can remain within a smaller
+  display, including on high-DPI systems. Global Hold and Return to
+  parked position controls remain outside the scrolling panel.
+* The optional scale status line reserves its height when disconnected,
+  so connecting the scale does not increase the required tab height.
+* Weight tab noise is displayed to 0.01 kg (10 g); for example,
+  0.003737 kg displays as 0.00 kg and 0.026 kg as 0.03 kg.
+  The underlying measurements, raw CSV values and stability decisions
+  retain their original precision. Missing noise displays as a dash.
+  Detailed scale diagnostics are available as tooltips.
+* `OK,READY,2,samd` indicates a successful USB protocol handshake.
+  A Windows Qt setGeometry warning is a window sizing issue, not itself
+  a scale communication failure.
+
+Offline physical-scale rehearsal remains:
+```powershell
+py -3.11 -m tools.platform_measurement_tester --twin --realistic --usb-scale
+```
+
+Modified relative to V26: `app.py`, `weight.py`, `__init__.py`,
+`README.md`, `tests/test_weight.py`, `tests/test_dtop_validation.py`.
+No files added or removed. Added regression coverage at 800 × 600 for
+scale connection, noise formatting, preserved CSV precision, long errors
+and disconnection. Windows/high-DPI hardware verification remains pending.
+
+## V26 — real USB scale with offline simulator
+
+Extract the complete V26 ZIP into the POC repository root, preserving
+`tools/platform_measurement_tester/`. Use the existing V25 environment.
+No firmware reflash or new Python packages are required if the V25
+requirements (including pyserial) are installed.
+
+### XIAO boot configuration
+
+Keep the three calibrated V2.1 MicroPython modules in the device root:
+`scale_proto_v2.py`, `scale_cal_v2.py` and `scale_usb_v2.py`.
+Keep existing `scale_cal_0.txt` and `scale_cal_1.txt` files; these contain
+the scale-specific calibration. Do not copy calibration between scales.
+
+Using Thonny, stop any current code with Ctrl+C and save this two-line
+program on the MicroPython device as `main.py` (replace any older
+main.py that starts live readings):
+
+```python
+from scale_proto_v2 import usb
+usb()
+```
+
+Power-cycle the XIAO. It runs the request/response USB server. A connected
+terminal may see `OK,READY,2,samd` or `OK,READY,2,rp2`; early boot
+messages can be missed when USB enumerates. No automatic tare occurs.
+Do not run the editor buffer using F5 on a memory-constrained SAMD21.
+Close Thonny and the standalone logger before starting the tester.
+The same V2.1 modules also work without main.py, because the tester
+interrupts any existing live loop, imports the installed V2 USB
+function in the REPL and starts it. On clean disconnect the tester sends
+EXIT; reconnecting starts the server again. A power cycle runs main.py.
+
+### Run with a physical scale
+
+From the repository root:
+
+```powershell
+py -3.11 -m tools.platform_measurement_tester --twin --realistic --usb-scale
+```
+
+For the simpler synthetic platform model, omit `--realistic`.
+`--usb-scale` is only allowed with the offline twin; it is rejected
+with `--live`, without `--twin`, or with `--twin-ip`.
+No physical encoder, IMU or Festo connection is opened in this mode.
+All platform motion, height, attitude and pressure commands are simulated.
+The scale remains disconnected until explicitly connected. The banner
+and Weight tab identify the real USB scale and simulated platform.
+Omit `--usb-scale` for the original simulated scale; normal live and
+measurement-only modes continue to support the same optional USB scale.
+
+1. Connect the XIAO over USB. In Weight, select **Refresh ports**, choose
+   the XIAO COM port and click **Connect scale**. The dedicated serial
+   reader uses the same protocol as live mode. If a handshake fails,
+   check the port and firmware, disconnect and reconnect.
+2. Observe the unloaded reading, then apply an independently known test
+   mass safely on the external bench scale. Wait for STABLE.
+3. Click **Capture payload**, remove the load and click **Use for test**.
+   Confirm the captured payload stays in Pressure Control, within 0.1 kg
+   rounding, even after the real scale reading falls.
+4. Start a normal simulator measurement or pressure test. Check the CSV
+   for `measurement_source=simulated`, `scale_source=USB`,
+   `payload_source=USB`, calibration generation, weight and age.
+   Simulator data remains disallowed as live-platform calibration input.
+5. Unplug the scale during the offline run. A missing or stale reading
+   must not be offered as a new capture or replaced with synthetic weight.
+   The captured payload and simulated run remain available. After a
+   disconnect/reconnect, the next capture requires a fresh stable reading.
+6. Optionally rehearse manual platform weighing with an available safe
+   external test load greater than 20 kg representing the platform.
+   Use the V25 offline manual hold workflow below. Select
+   **Manual platform weighing (rehearsal)** and confirm *simulated*
+   transfer only. The resulting platform_mass snapshot uses physical
+   scale readings but simulated platform data; it is not a measurement
+   of the unloaded platform. Never put the scale under a real platform
+   for this rehearsal.
+
+V26 does not change POC, D-to-P, platform mass persistence, simulator
+physics or the V2.1 calibration format. The real scale does not drive
+the simulator automatically; captured payload is still explicitly applied.
+
+### Validation and modified files
+
+97 tests passed using offscreen Qt and unittest discovery. New coverage
+includes the serial worker handshake with mocked USB responses, source
+selection in both simulator modes, disconnect/staleness without synthetic
+fallback, payload capture, simulated-platform snapshots and refusal to use
+simulator calibration for live operation. Invalid CLI combinations were
+checked. Physical COM-port operation and actual XIAO boot remain to be
+verified on the hardware.
+
+Modified since V25: `README.md`, `__init__.py`, `app.py`,
+`pressure_ui.py`, `weight.py`, `scale_link.py`,
+`tests/test_weight.py`, and `tests/test_dtop_validation.py`.
+No new or removed files. All other V25 files are unchanged.
+
+## Optional USB scale and manual platform weighing
+
+Extract the full ZIP into the POC repository root, retaining tools/platform_measurement_tester/.
+Requires an existing complete checkout with prior updates applied for live POC integration.
+Use the existing V24 Python environment and requirements. No firmware change from XIAO V2.1.
+The tester starts with the scale disconnected. Skip Weight to keep the usual workflow.
+
+### Rehearse first
+
+Run from the repository root with `py -3.11 -m tools.platform_measurement_tester --twin --realistic`
+or use --twin alone. Without --usb-scale, both modes use a synthetic scale. Weight → Connect scale.
+The simulated input is a manually adjustable mass, independent of pressure and lift.
+It simulates two seconds of settling after changes. It does not model contact, tipping,
+support reactions or the effect of the scale on encoder travel.
+
+* Enter 75.5 kg, wait for STABLE, Capture payload, change input to zero and Use for test.
+  Verify Payload (kg) stays 75.5. Simulate signal loss to check stale handling.
+* To rehearse platform capture, clear signal loss, set Pressure Control payload to 0,
+  select Manual platform weighing in Weight, arm the offline twin, and use Pressure →
+  Apply manual with all six simulator targets at zero. Wait for Manual pressures held.
+  Enter 19 kg then 41.25 kg in Weight. Only the second qualifies after settling.
+  Confirm simulated transfer, record and inspect snapshots.csv. This is a software
+  exercise at zero lift. Never interpret these inputs as physical actuator settings.
+
+### Physical scale
+
+Close Thonny and the standalone logger. Use Weight → Refresh ports and select the
+dedicated XIAO port. Connect sends Ctrl+C and a MicroPython REPL command to that
+device. Verify its identity first. The link uses STATUS information from READ replies,
+without automatic tare or calibration. Verify the empty reading and a reference
+weight before use. On error disconnect and reconnect. Live samples expire after 2 s.
+The separate USB worker cannot command valves. A scale fault blocks new weight
+captures and does not stop an ongoing pressure test.
+
+For external weighing, leave Manual platform weighing clear. While disarmed capture
+a stable payload in 0–100 kg. Use for test explicitly applies the latched value to
+0.1 kg. Verify the actual load matches before arming. A manual change clears scale
+attribution. Loading a different calibration may change Payload. Review it again.
+
+### Unloaded platform experiment
+
+Use the approved independent support, isolation and exclusion procedure described
+in Live pressure control below. A central scale alone may be unstable. Verify the
+fixture independently, prevent tipping and never reach beneath a pneumatically
+supported platform. Keep the moving area clear. Do not use an occupied platform.
+If safe placement, removal and load transfer cannot be established, skip this test.
+
+Set payload 0 before arming. Select Manual platform weighing. Arm starts recovery
+logging. Use existing Pressure Control → Pressure manual controls for all movement
+including raising for insertion, controlled lowering, raising for removal and final parking.
+Weight never initiates motion or changes interlocks. The running scale value appears
+in Pressure Control. Compare settled points at different support pressures. Check
+that the scale alone carries the full vertical reaction, including any residual muscle
+forces, and account for any fixture mass. A stable reading over 20 kg only screens
+for contact. Record only after independent confirmation. The button requires an
+armed, recording, settled manual hold, stable encoder/IMU and fresh STABLE weight
+above 20 kg. Save via Review & Save. Repeat to check reproducibility.
+
+The platform_mass snapshot records a single accepted scale sample with averaged
+sensor readings, commands and available readback. Full and pressure-step CSVs include
+latest scale fields, receipt UTC, age, sequence and calibration generation. Repeated
+sequence numbers identify reused samples. Times represent asynchronous receipt,
+not simultaneous acquisition. Recorded platform mass is used in session totals only.
+On restart platform mass defaults to 40 kg. Recheck any restored numeric payload.
+D-to-P validation, POC configuration and simulator physics retain their V24 assumptions.
+
+### V25 package changes and checks
+
+Modified README.md, __init__.py, app.py, pressure_ui.py and tests/test_dtop_validation.py.
+Added scale_link.py, weight.py and tests/test_weight.py. Other V24 files unchanged.
+94 tests passed using offscreen Qt and unittest discovery, including synthetic USB
+frames and both offline weighing workflows. Physical hardware has not been tested.
+
 
 ## Purpose and scope
 
 Evaluate one linear encoder (existing MultiEncoderTeensy firmware) and
 JY901-BT inclinometer; optionally command the six Ground-Loading Platform
-valves for static manual, pressure-sweep, four-height levelling and calibrated distance-sweep tests.
+valves for static manual, pressure-sweep, four-height levelling, calibrated distance sweeps and direct D-to-P validation.
 Measurement-only mode remains the default and works with either/both sensors.
 Live mode is an engineering commissioning tool, not the POC motion or
-safety controller. It deliberately bypasses pose, DtoP, park/unpark and
-workspace/actuator-length calculations. It is not for occupied operation.
+safety controller. The legacy manual, pressure and calibrated-distance tests continue
+to bypass POC pose/DtoP control. The new D-to-P validation mode uses POC's
+level-pose IK and pressure table lookup only, not the full ride controller,
+park/unpark or runtime workspace/hysteresis blending. It is not for occupied
+operation.
+
+## v24: direct experimental D-to-P validation — no four-point test needed
+
+Extract **Platform_Measurement_Tester_v24.zip** directly into an existing
+complete POC checkout with prior updates applied. This is a full tester-only
+package, not a POC runtime update. The newly added NumPy dependency is used
+for the D-to-P feature, using the existing POC IK and CSV reader; other modes
+retain their original behaviour. Install requirements if needed:
+
+```powershell
+py -3.11 -m pip install -r tools/platform_measurement_tester/requirements.txt
+py -3.11 -m tools.platform_measurement_tester --twin --realistic
+```
+
+For physical engineering testing, use `--live` instead of the twin arguments.
+The normal live arm requirements, local Ground-Loading configuration,
+inverted FL encoder, verified IMU datum, independent safety procedures and
+advisory-only Festo pressure readback remain unchanged. Use only secured inert
+ballast and an unoccupied clear rig. The tester is not a safety controller.
+
+### Workflow
+
+1. Set the **Payload (kg)** before arming; tare is fixed at 40 kg including
+   restraints. In simulation, parked datums are provided automatically.
+   For physical tests, verify sensor contact, zero datums and the rig's
+   approved actual-lift range.
+2. Open **Pressure Control → D-to-P validation**. Click **Open D-to-P CSV…**.
+   The supplied experimental CSV is in the tester's `examples/` directory
+   and is an exact copy of the separate 18 December experimental file.
+   The original POC table can also be selected manually. The selected file
+   is not auto-loaded on restart, copied to output, or applied to POC.
+3. Start and end are independent of the calibrated-distance test (defaults
+   10 and 30 mm). **Stop at actual FL lift** defaults to 45 mm. It is a hard
+   experimental-travel stop, not a tracking tolerance. Confirm the chosen
+   limit is within the verified contact range for this setup/load. Existing
+   encoder expected-end minus margin and any range check in this armed
+   session further constrain the allowed stop. A range check is optional;
+   four-point calibration is neither needed nor used.
+4. Steps come from **Test parameters → Sweeps** (5 mm through 30, 10 mm
+   through 100 and 10 mm above that by default). The optional 15.5 mm point
+   represents the previous 15 mm floor-clearance benchmark plus geometric
+   margin; the tester's encoder measures lift relative to parked, NOT a
+   guaranteed absolute clearance. With defaults there are six ascending
+   targets (10, 15, 15.5, 20, 25, 30) and five descending targets. The top
+   turning point is recorded once. The test is one cycle, not the pressure
+   sweep's N cycles.
+5. **Preview commands…** computes the six pressure words for every point
+   without network output. Inspect load, range, source and pressure ceiling.
+   Invalid tables/ranges or a planned point reaching the pressure ceiling
+   are rejected; no pressure is silently clipped. Use an appropriate end
+   below the saturation region. Original tables may clamp outside their
+   equivalent load grid exactly as POC does (shown in the file summary).
+6. Arm when parked and ready, then **Start D-to-P validation sweep**.
+   The same controller and slew/dwell/stability/timeout checks apply in
+   live and simulated modes. The plan uses the increasing branch on ascent
+   and the decreasing branch on descent, without history-dependent blending.
+   It computes the target level pose, six contractions, and interpolation at
+   (payload + 40) / 6 kg per muscle. No corrections, probe commands, pressure
+   ratios, feedback levelling or prior-point carry-over are applied.
+   The run advances after the first qualified stable window and dwell, even
+   if height/level error is beyond the normal tolerance. Actual-lift stop,
+   tilt-limit, negative lift, stale sensor, timeout and transport/storage
+   faults still stop or hold using the existing protections. No claim of
+   encoder contact is made outside the verified range.
+7. After the descending sweep, zero pressure is commanded and a stable
+   parked reading is required for completion. **View latest results…** shows
+   the settled points, signed mean errors, spreads, plots, mean absolute
+   error/RMS and count outside tolerance. The three-point mean uses the
+   encoder FL and the existing IMU-derived FR/rear estimates. Save complete
+   or partial records using **Save test CSVs…** (unchanged captures-folder
+   default), including `pressure_steps.csv` and `full.csv`. **Open saved
+   validation results…** displays the latest validation run in a previously
+   saved steps CSV. This is review-only; it cannot drive the platform.
+
+The CSV step kind is `dtop_step`, mode `dtop`. Records include
+`dtop_file`, `dtop_sha256`, `dtop_geometry`, `dtop_tare_kg`,
+`dtop_equivalent_load_kg`, `dtop_stop_height_mm`, `dtop_branch`,
+`dtop_contraction_mm_0..5`, the existing pressure words, payload, direction,
+roll/pitch, stability and settling time, FL/FR/RC estimates, mean lift,
+mean error (achieved minus target), minimum lift and spread.
+A tracking miss is not a failed measurement; a missing/unstable sample or
+trip is not a settled validation point. The full stream contains transient
+errors too; use settled step rows for comparisons.
+
+### POC compatibility and simulator
+
+Live direct validation requires the actual installed
+`kinematics.cfg_SuspendedPlatformMdx`, `kinematics.kinematics_V3`, and
+`output.d_to_p` modules from the complete checkout. It refuses a missing
+live dependency or a changed 40 kg/1000 mm/250 mm convention rather than
+silently using another geometry. Standalone offline simulation can use
+explicitly labelled reference snapshots of those same v258 modules inside
+`dtop_reference/`; these never serve as a live fallback. Original POC
+modules/files are not replaced.
+
+Use `--twin --realistic` for the measured-response approximation; basic
+`--twin` also supports validation but its arbitrary synthetic plant can
+have large errors or reach the chosen hard stop. Neither simulator establishes
+live accuracy. The realistic plant was fitted to related capture data, is
+limited to approximate response, and cannot identify all independent valve
+effects. The experimental table has no per-muscle trim or independently
+verified full-load/descending calibration.
+
+See [V24_VALIDATION.md](V24_VALIDATION.md) for the test evidence and precise
+file changes.
+
+## v23: measured 0/83 kg simulator and dimension-based levelling
+
+Extract **Platform_Measurement_Tester_v23.zip** directly into an existing
+complete POC checkout with prior updates applied. No new runtime dependencies
+and no POC runtime, kinematics, D-to-P, Festo communications or ride changes.
+See [V23_VALIDATION.md](V23_VALIDATION.md) for measured replay errors,
+levelling capture findings and offline test outcomes, including failures.
+
+* **Pressure Control → Test parameters → Levelling → Preferred level spread
+  (mm)** defaults to 1.0 mm. The spread is the estimated maximum difference
+  of the three lifts relative to the selected inclination datum, using the
+  configured geometry. Stop at the first settled observation in tolerance:
+  no second probe or extra correction merely to improve that result.
+  The prior ±0.1° immediate and ±0.2° timed angular acceptance remain as
+  acceptable fallback results, not proof of 1 mm spread. Final manual
+  measurements are independently requalified; drift checks remain.
+* **Anchor approach ±mm** defaults to 3.0 mm instead of chasing 1 mm at
+  every nominal four-point height. Up to 5 mm is configurable. If already
+  within the preferred level spread and within the previous ±5 mm approach
+  envelope, accept the measured height without further height refinement.
+  Actual encoder height, not nominal height, remains the lookup coordinate.
+  The highest anchor retains its separate down-only/contact-margin logic.
+* During a distance sweep, height and level tolerances remain separate
+  (defaults ±1 mm and 2 mm). Once level is in tolerance, a pending second
+  trim-axis probe is not sent merely to refine level; the remaining height
+  error is corrected, then both criteria are checked again. No reduction
+  of the dwell, freshness/stability, contact or pressure bounds.
+* The realistic offline model is fitted using both 0 kg four-point streams,
+  the 83 kg full stream, and local settled roll/pitch probe differences.
+  The separate 0 kg distance sweep remains held out for validation.
+  Payload is added mass, not gross mass. Intermediate payload responses
+  are interpolated; above 83 kg the model is clamped to the measured
+  payload endpoint rather than extrapolating. The shared encoder travel
+  is 206.2 mm, measured unloaded; the loaded run reached the pressure
+  ceiling at about 176 mm without establishing encoder contact loss.
+* The simulator is isolated from network output and cannot validate
+  physical calibration/clearance or occupied operation. The unloaded
+  model is challenging: four-point completes but full workflows have
+  unresolved sweep misses (see report). Do not relax live limits based
+  on passing or failing these synthetic tests.
+
+Run the GUI as before:
+```bat
+python -m tools.platform_measurement_tester --twin --realistic
+```
+Capture-seeded offline regression can now run for either measured payload:
+```bat
+python -m tools.platform_measurement_tester.simulator_runner --payload 0 --output sim_0kg
+python -m tools.platform_measurement_tester.simulator_runner --payload 83 --output sim_83kg
+```
+The runner exits 1 if any strict case fails; inspect report.json/report.md.
+The unloaded holdout-offset scenario is omitted at 83 kg. For optional
+offline refitting use the commands in V23_VALIDATION.md (NumPy/SciPy only
+required for fitting). Older model JSONs remain readable by the runner.
+
+## v22: physical calibration replay in the simulator; unrestricted CSV filenames
+
+Extract **Platform_Measurement_Tester_v22.zip** directly into the existing
+complete POC checkout with prior updates applied. No new dependencies,
+files or changes to pressure-control or simulation algorithms.
+
+- Both physical and simulated calibration captures can be selected in
+  `--twin` (including the realistic offline simulator). The distance
+  tab identifies when a physical capture is being used in simulation.
+  Simulated measurements may behave differently from the original
+  physical platform: this is a workflow test, not a physical validation.
+- Only physical captures can be selected for `--live`. A simulated
+  capture remains reviewable but cannot be activated. The CSV importer
+  enforces this restriction independently of the button, rejects mixed
+  or unknown measurement sources in calibration records, and revalidates
+  the selected source when arming. New simulator recordings still have
+  `measurement_source=simulated`, even when seeded by physical data.
+  Existing geometry, pressure, contact-range and parked-state checks
+  remain unchanged.
+- The saved-run browser scans CSV files by their event content, not name.
+  Renamed files including `pressure_steps(1).csv` and uppercase `.CSV`
+  are discovered. Header/first-record checks skip full streams and
+  snapshot exports without reading their complete contents.
+  No capture files are modified by browsing or loading them.
+
+## v21: inspect saved runs, then explicitly select the sweep calibration
+
+Extract **Platform_Measurement_Tester_v21.zip** directly into an existing
+complete POC checkout with prior updates applied. It replaces the tester
+files under `tools/platform_measurement_tester/`. No new dependencies,
+runtime/POC changes, or changes to pressure output, levelling, discovery,
+distance-sweep movement, or simulator algorithms.
+
+### Review saved data, without connecting sensors
+
+- **Review & Save → Open saved runs…**, or **Pressure Control → Distance
+  sweep → Open saved runs…** lists the existing four-point captures in the
+  selected folder and its subfolders. The default folder is the enclosing
+  POC checkout's `captures` directory, if present; otherwise the working
+  directory. Use **Choose folder…** or **Refresh folder** to change or
+  refresh the list. Choose **Open CSV…** (or **Open calibration CSV…** on
+  the distance tab) to inspect a particular file. The browser discovers pressure-event CSVs by content (v22), not large
+  full-stream files. Both scanning and explicit opening support any CSV filename.
+- Each four-point run in an event CSV gets its own row: UTC time, recorded
+  payload, physical/simulated source, recorded and qualified point counts,
+  highest qualified height, file/run ID and complete/partial/not usable
+  status. The selected run shows four rows including missing points,
+  target/actual encoder heights, roll/pitch, estimated level spread,
+  manual top-of-plate measurements and result. Select a point for its
+  original result/rejection reason and all six commanded pressures.
+- Green preferred and orange acceptable are qualified final readings;
+  orange provisional is an initial settled reading only, not a confirmed
+  anchor. Failed/invalid/incomplete points are red; pending is grey.
+  Qualification shown here is relative to recorded measurements and
+  limits, not approval to move the platform under current conditions.
+  A partial run with fewer than two qualified anchors is still reviewable.
+  Manual top-minus-estimated-lift datum outliers greater than 5 mm from
+  the within-run median (at least three comparable measurements) are
+  flagged for review; the source data and qualification are not changed.
+- Reviewing does not change the active calibration or the Payload field.
+  No sensors, arm state or matching payload are needed for read-only
+  inspection. A new disk scan/open is available while disarmed or paused
+  (not during active movement), avoiding disk work in the control loop.
+
+### Use a saved calibration
+
+1. Select a run and click **Use for distance sweep**. The original loader
+   still checks the physical/simulated source, geometry, encoder channel,
+   inversion/reference, IMU mapping/target, contact range and pressure
+   bounds, qualified anchor count, distinct heights and monotonic FL
+   pressure. A readable file need not be compatible with the tester.
+2. Confirm that the actual payload and measuring arrangement match the
+   capture. If disarmed, the Payload field is updated to the recorded
+   value only after confirmation and successful validation. If armed,
+   the platform must be parked/idle (zero commanded pressure), and the
+   payload must already match. To change loads, park and disarm first.
+   No output or motion is requested by selecting a calibration.
+3. If offered, optionally include unconfirmed settled readings as
+   provisional seeds; No uses only confirmed points. The selected run
+   and its applicable constraints are rechecked on arming. A newer run
+   in the same CSV cannot silently replace the chosen run.
+4. The distance tab names the active calibration separately from the
+   preview, with payload, qualified count, sweep range, source and UTC
+   date. Arm and start the sweep using the existing controls. Starting a
+   new four-point test invalidates the previous selection as before.
+
+### CSV saves
+
+Both **Save test CSVs…** and the individual Review & Save CSV choosers
+now start at `<POC checkout>/captures` if it exists, otherwise the current
+working directory. The checkout is determined from the installed tester's
+location, not the name of the checkout or the location of the config file.
+The directory is not created automatically. Choose another destination
+if desired.
+
+New exported pressure-test copies retain the timestamp and unique session
+ID and append the payload and test type, e.g.
+`20261217_114710_32186c_83kg_4point/pressure_steps.csv`.
+Individual CSV exports use the same informative prefix; mixed test types
+are listed in the name and unknown/mixed payloads are explicitly marked.
+Recovery folder names and contents remain unchanged; historical captures
+need not be renamed or converted. Duplicate exports get a numbered
+suffix, and the same existing nonmoving-state save rules apply.
+
+The new browser supersedes the immediate-load instructions in older
+sections of this README. Existing saved CSVs remain supported.
+
+## v20: selected tab width and review while armed (UI-only)
+
+Requires an existing complete POC checkout with prior updates applied.
+Extract this ZIP directly into the POC repository root, overwriting the
+tester files under `tools/platform_measurement_tester/`. No new files,
+dependencies, POC runtime changes or motion/calibration algorithm changes.
+
+- Main tabs, pressure-control subtabs and test-parameter tabs now reserve
+  width for the bold selected text plus padding. They scroll rather than
+  truncate the label if the window is too narrow.
+- **Review & Save** remains selectable while armed. After a four-point
+  test, select it to inspect the current session or save individual CSVs,
+  without returning to parked or disarming. The existing bundled
+  **Save test CSVs…** action is unchanged.
+- Exports while armed are available in the same nonmoving states as the
+  bundled save; they make point-in-time copies without stopping recording
+  or modifying the recovery originals, including while holding a
+  completed test. During movement, review remains readable but export
+  is disabled. A state or session change while the file dialog is open
+  cancels the export. The table refreshes on entering/selecting a session
+  and when new events are available at a paused state. Sensor configuration,
+  reference imports, and new-session actions retain their existing locks.
+- The v19 simulator baseline is retained; controller and simulator model
+  are unchanged. All 72 unit/GUI tests passed, and all 17 accelerated
+  scenario results exactly match v19 (15 passed, two existing strict
+  preferred-tolerance stress misses).
 
 ## v19: continuous range discovery, downward response and clearer tabs
 
@@ -280,9 +779,9 @@ the expected fault/hold occurs and pressure words stay unchanged afterwards.
 The default all-scenario command returns exit code 1 if any case fails.
 Use the report rather than treating this as a launcher error.
 
-### Data provenance and limits
+### Data provenance and limits (historical v17–v22 model)
 
-The bundled JSON is a first-pass fit from the 16 December 2026 unloaded
+The prior bundled JSON was a first-pass fit from the 16 December 2026 unloaded
 4-point stream (session 20261216_122512_b4fb4c), checked independently against
 the later distance-sweep stream (20261216_132041_ee5481). Source hashes,
 fitted coefficients, fit parameters, fixture anchors and measured errors
@@ -1047,14 +1546,17 @@ The plots are native Qt widgets, requiring no extra libraries.
 
 ### Review & Save
 
-Stop recording, select the desired session in the dropdown, review row
+Select the desired session in the dropdown, review row
 and snapshot counts, approximate duration between first and last stream
 sample, and the snapshot table (including predicted height and signed
 validation error). The table uses lift/relative angles when zeroed, and
 corrected position/mapped angles otherwise. Use **Save full capture CSV**
 for all stream rows, **Save snapshots CSV** for static measurements and
 validation checks, or **Save pressure steps CSV** for pressure-test events.
-Each file can be exported separately after disarming/stopping recording. Use **Load reference CSV** to import prior reference rows;
+Each file can be exported separately after stopping recording or while
+armed in a nonmoving state. The recording stays active and unchanged
+when an armed export is made. Use **Load reference CSV** to import prior reference rows
+while disarmed and not recording;
 v1 files remain compatible. Existing in-memory references are retained
 when creating a new session.
 

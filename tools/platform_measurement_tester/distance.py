@@ -97,8 +97,39 @@ def pressure_slope(anchors,scout,height,lookup,ceiling):
     return max(1.,min(2*gradient,max(.5*gradient,local)))
 
 
-def read_calibration(path, cfg, *, simulated, points, axis_map, channel, lookup):
-    """Read qualified anchors from the latest recorded four-point test.
+def csv_number(r, name):
+    try:
+        value = float(r[name])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f"Missing or invalid {name} in levelling CSV") from None
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite {name} in levelling CSV")
+    return value
+
+
+def anchor_rejection(r, target_roll, target_pitch, ceiling):
+    """Shared per-observation qualification for import and read-only review."""
+    result = r.get("pressure_status", "").split(":")[0].split(" (")[0]
+    if result not in ("preferred", "acceptable"):
+        return "Result not qualified: " + (result or "missing status")
+    if r.get("stable", "").lower() not in ("true", "1"):
+        return "Measurement not stable"
+    h = csv_number(r, "encoder_height_mm")
+    if not 0 < h < ceiling or "unverified" in r.get("encoder_contact_status", ""):
+        return "Outside recorded/allowed encoder contact range"
+    if max(abs(csv_number(r, "roll_delta_deg") - target_roll),
+           abs(csv_number(r, "pitch_delta_deg") - target_pitch)) > .200001:
+        return "Outside relaxed inclination tolerance"
+    return ""
+
+
+def calibration_source_allowed(source, simulated):
+    """Physical captures work in either mode; synthetic data never in live."""
+    return source == "physical" or (simulated and source == "simulated")
+
+
+def read_calibration(path, cfg, *, simulated, points, axis_map, channel, lookup, run_id=None):
+    """Read qualified anchors from the selected (or latest recorded) four-point test.
 
     Only pressure_steps events are used (never ordinary stream samples).
     An incomplete run is valid when it has two distinct usable anchors.
@@ -111,33 +142,37 @@ def read_calibration(path, cfg, *, simulated, points, axis_map, channel, lookup)
     with Path(path).open(newline="", encoding="utf-8-sig") as f:
         rows = [r for r in csv.DictReader(f) if r.get("pressure_mode") == "level"]
     levels = [r for r in rows if r.get("kind") == "level"]
-    if not levels:
-        raise ValueError("No recorded levelling points found. Select pressure_steps.csv, not full.csv.")
-    run = levels[-1].get("pressure_test_run", "")
+    if run_id is None:
+        if not levels:
+            raise ValueError("No recorded levelling points found. Select pressure_steps.csv, not full.csv.")
+        run = levels[-1].get("pressure_test_run", "")
+    else:
+        run = "" if str(run_id) == "legacy" else str(run_id)
     if run:
         rows = [r for r in rows if r.get("pressure_test_run") == run]
     else:
+        rows = [r for r in rows if not r.get("pressure_test_run")]
         # Older captures have no run ID. Require an unambiguous single run.
         try:
-            indices = [int(r["pressure_level"]) for r in levels]
+            indices = [int(r["pressure_level"]) for r in rows if r.get("kind") == "level"]
         except (KeyError, TypeError, ValueError):
             raise ValueError("Older CSV is missing valid levelling point numbers.") from None
         if any(b <= a for a, b in zip(indices, indices[1:])):
             raise ValueError("Older CSV contains multiple levelling runs without run IDs; select one run's CSV.")
     levels = [r for r in rows if r.get("kind") == "level"]
+    if not levels:
+        raise ValueError("Selected run contains no recorded levelling points.")
+    num = csv_number
+    capture_source = levels[0].get("measurement_source")
+    if not calibration_source_allowed(capture_source, simulated):
+        raise ValueError("CSV sensor source is not permitted in this tester (physical vs twin); simulated data cannot drive the live platform.")
 
-    def num(r, name):
-        try:
-            value = float(r[name])
-        except (KeyError, TypeError, ValueError):
-            raise ValueError(f"Missing or invalid {name} in levelling CSV") from None
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite {name} in levelling CSV")
-        return value
+    # Check the entire selected run, including the endpoint metadata that
+    # contributes to travel limits, not merely the accepted anchor rows.
+    if any(r.get("measurement_source") != capture_source for r in rows):
+        raise ValueError("Missing or mixed physical/simulated source in selected calibration run.")
 
     def check(r):
-        if r.get("measurement_source") != ("simulated" if simulated else "physical"):
-            raise ValueError("CSV sensor source differs from this tester (physical vs twin).")
         if abs(num(r, "payload_kg") - cfg.payload) > .001:
             raise ValueError(f"CSV payload is {num(r, 'payload_kg'):g} kg; set Payload to that value only if the actual load matches.")
         if r.get("reference") != "FL" or num(r, "encoder_sign") != -1:
@@ -176,15 +211,9 @@ def read_calibration(path, cfg, *, simulated, points, axis_map, channel, lookup)
         point=int(num(r,"pressure_level"))
         if point not in (1,2,3,4):raise ValueError("Invalid calibration point number")
         if initial and point in confirmed:continue
-        result = r.get("pressure_status", "").split(":")[0].split(" (")[0]
-        if result not in ("preferred", "acceptable") or r.get("stable", "").lower() not in ("true", "1"):
+        if anchor_rejection(r, cfg.target_roll, cfg.target_pitch, ceiling):
             continue
         h = num(r, "encoder_height_mm")
-        if not 0 < h < ceiling or "unverified" in r.get("encoder_contact_status", ""):
-            continue
-        if max(abs(num(r, "roll_delta_deg") - cfg.target_roll),
-               abs(num(r, "pitch_delta_deg") - cfg.target_pitch)) > .200001:
-            continue
         words = tuple(num(r, f"command_mbar_{i}") for i in range(6))
         if any(not 0 <= v <= cfg.ceiling or not v.is_integer() for v in words):
             raise ValueError("CSV anchor pressure exceeds current bounds or is not an integer mbar.")
@@ -198,7 +227,7 @@ def read_calibration(path, cfg, *, simulated, points, axis_map, channel, lookup)
             anchors.append((h, tuple(map(int, words))))
     anchors.sort()
     if len(anchors) < 2 or any(b[0] <= a[0] + .5 for a, b in zip(anchors, anchors[1:])):
-        raise ValueError(f"Latest run has {len(anchors)} usable anchors; need at least two distinct qualified heights.")
+        raise ValueError(f"Selected run has {len(anchors)} usable anchors; need at least two distinct qualified heights.")
     if any(b[1][5]<=a[1][5] for a,b in zip(anchors,anchors[1:])):
         raise ValueError("Non-increasing FL pressure in recorded calibration")
     target_heights(min(anchors[-1][0], ceiling-1))
@@ -256,4 +285,5 @@ def read_calibration(path, cfg, *, simulated, points, axis_map, channel, lookup)
     first,words=seeds[0]
     cleaned=[(q,h) for q,h in scout if q<words[5] and h<first-.05]+[(words[5],first)]
     return dict(anchors=anchors, seeds=seeds, seed_scout=cleaned, scout=scout, ceiling=ceiling, end=end,
-                reason=reason, run=run or "legacy", source=source, provisional=provisional)
+                reason=reason, run=run or "legacy", source=source, provisional=provisional,
+                payload=cfg.payload, utc=rows[0].get("utc", ""), measurement_source=capture_source)

@@ -465,6 +465,38 @@ class TestPressure(unittest.TestCase):
         self.assertEqual(c.state,"fault")
         self.assertEqual(c.take_events()[0]["kind"],"unsettled")
 
+    def test_mm_stop_does_not_request_another_probe(self):
+        c=Controller(Settings(level_spread_tol=1.0))
+        c.mode="level";c.level_index=0;c.targets=[20,80,140,190]
+        c.goal=c.sent=c.base=(2000,)*6
+        c.action="probe_roll";c.state="waiting"
+        c.before=Sample(20,.8,.6,True);c.level_start=0
+        good=Sample(20,.02,.02,True)
+        self.assertLess(c.predicted_level_span(good),1)
+        c._level_result(5,good,5)
+        self.assertEqual(c.state,"manual_measure")
+        self.assertEqual(c.pending_level["result"],"preferred")
+        self.assertEqual(c.goal,c.sent)
+        self.assertEqual(len(c.jac),0)
+
+    def test_anchor_approach_does_not_chase_nominal_if_already_level(self):
+        c=Controller(Settings(level_approach_tol=3,level_spread_tol=1))
+        c.mode="level";c.level_index=0;c.targets=[20,80,140,190]
+        c.goal=c.sent=(2000,)*6;c.nominal=2000
+        s=Sample(16.5,.02,.02,True)
+        c._approach_point(10,s,5)
+        self.assertEqual(c.state,"manual_measure")
+        self.assertEqual(c.pending_level["sample"].height,16.5)
+        self.assertEqual(c.goal,c.sent)
+
+    def test_level_spread_quality_legacy_angular_fallback(self):
+        c=Controller(Settings(level_spread_tol=1))
+        s=Sample(20,.095,.095,True)
+        self.assertGreater(c.predicted_level_span(s),1)
+        self.assertTrue(c._within(s))  # do not spend more time than v22
+        self.assertEqual(c._level_quality(s),"acceptable")
+        self.assertEqual(c._level_quality(Sample(20,.3,0,True)),"unsuccessful")
+
     def test_relaxed_tolerance_and_no_move_on_manual_record(self):
         c=Controller(Settings(preferred_time=10,relaxed_time=10))
         c.mode="level";c.level_index=0;c.targets=[20,80,140,190];c.end_height=205

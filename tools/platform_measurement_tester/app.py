@@ -10,7 +10,9 @@ import time
 from PyQt5 import QtCore, QtGui, QtWidgets as Q
 from .plots import Plot
 from .recording import Recording
-from .pressure_ui import PressureTab, PRESSURE_FIELDS
+from .saved_runs import default_capture_dir
+from .weight import Weight, META
+from .pressure_ui import PressureTab, PRESSURE_FIELDS, BoldTabWidget
 from .festo_link import FestoLink, OfflineTwinLink, TwinFestoLink, validate_twin_ip
 from .simulated_sensors import frames
 from .realistic_simulator import RealisticPlant, SCENARIOS
@@ -34,7 +36,7 @@ FIELDS = [
     "window_s", "encoder_span_mm", "tilt_span_deg", "stable",
     "reference_prediction_mm", "validation_error_mm", "assessment",
 ]
-FIELDS += PRESSURE_FIELDS + ["measurement_source", "output_mode", "test_endpoint"]
+FIELDS += META + PRESSURE_FIELDS + ["measurement_source", "output_mode", "test_endpoint"]
 DEFAULT_CONFIG = Path.home() / ".platform_measurement_tester.json"
 DEFAULT_TWIN_CONFIG = Path.home() / ".platform_measurement_tester_twin.json"
 DEFAULT_REALISTIC_CONFIG = Path.home() / ".platform_measurement_tester_realistic_twin.json"
@@ -176,13 +178,16 @@ class StartupSensorsDialog(Q.QDialog):
 
 
 class Tester(Q.QWidget):
-    def __init__(self, config, live=False, link_factory=FestoLink, *, twin=False, twin_ip=None, realistic=None):
+    def __init__(self, config, live=False, link_factory=FestoLink, *, twin=False, twin_ip=None, realistic=None, usb_scale=False):
         super().__init__()
         self.config = Path(config)
         if (live and twin) or (twin_ip is not None and not twin):
             raise ValueError("Twin and live output are mutually exclusive")
         if realistic is not None and (not twin or live or twin_ip is not None):
             raise ValueError("Realistic simulator requires offline --twin; no live or EasyIP output")
+        if usb_scale and (not twin or live or twin_ip is not None):
+            raise ValueError("USB scale rehearsal requires offline --twin, without --twin-ip")
+        self.usb_scale = bool(usb_scale)
         self.realistic_plant = RealisticPlant(realistic) if realistic is not None else None
         self.twin = bool(twin)
         self.twin_ip = validate_twin_ip(twin_ip) if twin_ip is not None else None
@@ -190,6 +195,8 @@ class Tester(Q.QWidget):
         if twin:
             self.link_factory = TwinFestoLink if self.twin_ip else OfflineTwinLink
         mode = ("REALISTIC OFFLINE SIMULATOR" if realistic is not None else "TWIN — SIMULATED SENSORS" if twin else "LIVE pressure control" if live else "measurement only")
+        if self.usb_scale:
+            mode += " — REAL USB SCALE"
         self.setWindowTitle(f"Platform Measurement Tester {__version__} — "+mode)
         self.resize(960, 850)
         self.enc = self.imu = None
@@ -204,6 +211,7 @@ class Tester(Q.QWidget):
         self.recording = None
         self.current = None
         self.sessions = []
+        self._reviewed_counts = None
         self.recovery = self.config.resolve().parent / (self.config.stem + "_recovery")
         self.last_plot = 0.0
         self.last_log = None
@@ -248,11 +256,21 @@ class Tester(Q.QWidget):
             self.twin_banner=Q.QLabel("TWIN TEST — SIMULATED ENCODER / IMU — " +
                 ("EasyIP emulator: "+self.twin_ip if self.twin_ip else "OFFLINE, NO NETWORK OUTPUT"))
             if self.realistic_plant is not None:
-                self.twin_banner.setText("REALISTIC OFFLINE SIMULATOR — "+self.realistic_plant.scenario+" — NO NETWORK OUTPUT; fitted at 0 kg, other loads illustrative")
+                self.twin_banner.setText("REALISTIC OFFLINE SIMULATOR — "+self.realistic_plant.scenario+" — NO NETWORK OUTPUT; fits: 0/83 kg; interpolated between, clamped above 83 kg")
+            if self.usb_scale:
+                self.twin_banner.setText(self.twin_banner.text()+" | REAL USB SCALE ONLY — platform measurements simulated")
             self.twin_banner.setStyleSheet("background:#fff0bf;color:#523b00;font-weight:bold;padding:6px;")
             self.twin_banner.setWordWrap(True)
             outer.addWidget(self.twin_banner)
-        self.tabs=Q.QTabWidget(); outer.addWidget(self.tabs,1)
+        # The largest tab can exceed a smaller monitor's available height
+        # (especially with Windows DPI scaling). Keep the window resizable,
+        # with only the tab area scrolling; global Hold/park stay outside.
+        self.tabs=BoldTabWidget()
+        self.tab_scroll=Q.QScrollArea()
+        self.tab_scroll.setFrameShape(Q.QFrame.NoFrame)
+        self.tab_scroll.setWidgetResizable(True)
+        self.tab_scroll.setWidget(self.tabs)
+        outer.addWidget(self.tab_scroll,1)
         self.setStyleSheet(
             "QTabBar::tab { padding: 5px 12px; border: 1px solid #b9b9b9; "
             "border-bottom: 2px solid #b9b9b9; background: #eaeaea; color: #222; }"
@@ -381,6 +399,9 @@ class Tester(Q.QWidget):
         self.session_select=Q.QComboBox(); sel.addWidget(self.session_select,1)
         self.session_select.currentIndexChanged.connect(self._review)
         self.new_capture=Q.QPushButton("New snapshot session"); self.new_capture.clicked.connect(self._new_capture_file); sel.addWidget(self.new_capture)
+        self.saved_runs_btn=Q.QPushButton("Open saved runs…")
+        self.saved_runs_btn.clicked.connect(lambda:self.pressure._browse_saved_runs())
+        rv.addWidget(self.saved_runs_btn)
         self.summary=self._fixed_status("No captures yet"); rv.addWidget(self.summary)
         self.recovery_path=Q.QLineEdit(str(self.recovery)); self.recovery_path.setReadOnly(True)
         rv.addWidget(Q.QLabel("Recovery files (automatically retained)")); rv.addWidget(self.recovery_path)
@@ -410,6 +431,15 @@ class Tester(Q.QWidget):
         self.transport.currentIndexChanged.connect(self._enable_controls)
         self.pressure=PressureTab(self,self.live,self.link_factory)
         self.tabs.insertTab(2,self.pressure,"Pressure Control")
+        self.weight=Weight(self)
+        self.tabs.addTab(self.weight,"Weight")
+        self.weight.live_label=self._fixed_status("")
+        # Reserve one line even while the optional scale is disconnected.
+        policy=self.weight.live_label.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.weight.live_label.setSizePolicy(policy)
+        self.weight.live_label.hide()
+        self.pressure.layout().insertWidget(2,self.weight.live_label)
         if self.live:
             bar=Q.QHBoxLayout();outer.addLayout(bar)
             self.live_status=self._fixed_status("Disarmed")
@@ -588,6 +618,10 @@ class Tester(Q.QWidget):
             self._disconnect(kind)
             return
         try:
+            port=self.iport if kind=="imu" else self.eport
+            reader=self.weight.reader
+            if reader and reader.is_alive() and (kind=="imu" or self.transport.currentText()=="Serial") and reader.port.casefold()==port.currentText().strip().casefold():
+                raise ValueError("Port in use by scale")
             if kind=="encoder":
                 if (self.transport.currentText()=="Serial" and self.imu is not None
                         and self.eport.currentText().strip().casefold()==self.iport.currentText().strip().casefold()):
@@ -658,13 +692,27 @@ class Tester(Q.QWidget):
             self.ebtn.setText("Simulated encoder"); self.ibtn.setText("Simulated IMU")
         self.log_btn.setText("Recording automatically" if armed else "Stop recording" if logging else "Start recording")
         self.log_btn.setEnabled(not armed)
-        self.tabs.setTabEnabled(3,not armed)
-        selected=self._selected_session()
-        self.save_full.setEnabled(not locked and selected is not None and selected.stream_path.is_file())
-        self.save_snap.setEnabled(not locked and selected is not None and selected.snapshot_path.is_file())
-        self.save_steps.setEnabled(not locked and selected is not None and selected.steps_path.is_file())
+        # Review is read-only while armed; individual exports follow the
+        # same nonmoving-state guard as Save test CSVs.
+        self._refresh_review_exports()
         if self.pressure:
             self.pressure._update_save_button()
+            if self.pressure.run_browser and self.pressure.run_browser.isVisible():
+                self.pressure.run_browser.update_controls()
+
+    def _can_review_export(self):
+        if self.pressure and self.pressure.armed:
+            return self.pressure._can_export_copies()
+        return self.recording is None
+
+    def _refresh_review_exports(self):
+        rec=self._selected_session()
+        allowed=self._can_review_export()
+        for button,path in ((self.save_full,rec.stream_path if rec else None),
+                            (self.save_snap,rec.snapshot_path if rec else None),
+                            (self.save_steps,rec.steps_path if rec else None)):
+            button.setEnabled(bool(allowed and path is not None and path.is_file()))
+            button.setToolTip("" if allowed else "Available when the test is paused or recording has stopped.")
 
     def _configure_encoder(self):
         try:
@@ -813,6 +861,7 @@ class Tester(Q.QWidget):
             label.setText(signed(v))
         self.minimum.setText(signed(row["min_sampled_lift_mm"]))
         avg=self._row(now,True)
+        self.weight.update_sample(now,avg)
         self.stability.setText("Stable (both sensors)" if avg["stable"] else "Waiting / moving")
         if self.startup_dialog is not None and self.startup_dialog.isVisible():
             self.startup_dialog.refresh(now,row,avg)
@@ -825,6 +874,13 @@ class Tester(Q.QWidget):
             if c.mode=="distance":
                 target=row["pressure_target_height_mm"]
                 row["distance_height_error_mm"]=row["encoder_height_mm"]-target if row["encoder_height_mm"]!="" and target!="" else ""
+            if c.mode=="dtop" and c.action=="dtop_point":
+                hs=[row.get("height_"+pt+"_mm","") for pt in ("FL","FR","RC")]
+                if all(v!="" for v in hs):
+                    mean=sum(hs)/3
+                    row.update(dtop_fl_mm=hs[0],dtop_fr_mm=hs[1],dtop_rc_mm=hs[2],
+                               dtop_mean_height_mm=mean,dtop_mean_error_mm=mean-row["pressure_target_height_mm"],
+                               dtop_min_height_mm=min(hs),dtop_spread_mm=max(hs)-min(hs))
             lift=row.get("encoder_height_mm","")
             row["encoder_contact_status"]="unknown / stale" if lift=="" else "near limit / unverified" if lift>=self.pressure.controller.contact_ceiling else "within configured range"
         if self.recording:
@@ -846,8 +902,7 @@ class Tester(Q.QWidget):
             if self.recording:
                 elapsed=int(now-self.record_start)
                 self.rec_status.setText(f"Recording   {elapsed//60:02d}:{elapsed%60:02d}   {self.recording.samples:,} rows   {self.recording.snapshots:,} snapshots")
-                if self.tabs.currentIndex()==3 and self._selected_session() is self.recording:
-                    self.summary.setText(f"{self.recording.samples:,} stream rows    |    {self.recording.snapshots:,} snapshots    |    Recording: {elapsed} s")
+
         if not self.freeze.isChecked() and now-self.last_plot>=.075:
             self.last_plot=now
             def val(x):return None if x=="" else x
@@ -857,6 +912,17 @@ class Tester(Q.QWidget):
             self.pplot.add(now,[row[f"command_mbar_{i}"] if row.get(f"command_mbar_{i}","")!="" else None for i in range(6)])
         self.pressure.tick(now,row,avg)
         self._pressure_status()
+        if self.tabs.currentIndex()==3:
+            rec=self._selected_session()
+            # Do not rebuild the table repeatedly during movement. Refresh
+            # newly recorded events at a pause, and on entry/session selection.
+            if rec and self._can_review_export() and self._reviewed_counts!=(rec,rec.snapshots,rec.steps):
+                self._review()
+            else:
+                self._refresh_review_exports()
+            if rec is not None and rec is self.recording:
+                elapsed=int(now-self.record_start)
+                self.summary.setText(f"{rec.samples:,} stream rows | {rec.snapshots:,} snapshots | {rec.steps:,} pressure events | Recording: {elapsed} s")
 
     def _restore_sessions(self):
         if not self.recovery.is_dir(): return
@@ -898,6 +964,7 @@ class Tester(Q.QWidget):
     def _review(self,*_):
         rec=self._selected_session()
         self.table.setRowCount(0)
+        self._reviewed_counts=(rec,rec.snapshots,rec.steps) if rec else None
         if not rec:
             self.summary.setText("No captures yet")
         else:
@@ -931,12 +998,24 @@ class Tester(Q.QWidget):
 
     def _export(self,kind):
         rec=self._selected_session()
-        if rec is None or self.recording or self.pressure.armed: return
-        path,_=Q.QFileDialog.getSaveFileName(self,"Save "+kind+" CSV",rec.directory.name+"_"+kind+".csv","CSV (*.csv)")
+        if rec is None or not self._can_review_export():return
+        try:
+            default=str(default_capture_dir()/(rec.export_name()+"_"+kind+".csv"))
+        except (OSError,ValueError,csv.Error) as ex:
+            self._notice(f"Cannot read test metadata for export: {ex}");return
+        path,_=Q.QFileDialog.getSaveFileName(self,"Save "+kind+" CSV",default,"CSV (*.csv)",
+                                          options=Q.QFileDialog.DontUseNativeDialog)
         if not path:return
+        # The dialog dispatches timers. Recheck both selection and the
+        # nonmoving-state guard before copying, without altering the run.
+        if rec is not self._selected_session() or not self._can_review_export():
+            self._notice("Test state or session changed; wait for a pause and save again.")
+            self._refresh_review_exports()
+            return
         if not Path(path).suffix:path+=".csv"
         try:
-            rec.export(kind,path); self._notice(f"Saved {path} (recovery copy retained)")
+            rec.export(kind,path,allow_active=self.pressure.armed and rec is self.recording)
+            self._notice(f"Saved {path} (recovery copy retained)")
         except (OSError,ValueError) as ex:self._notice(f"Export failed: {ex}")
 
     def _capture(self):
@@ -1028,6 +1107,7 @@ class Tester(Q.QWidget):
     def closeEvent(self,event):
         if self.pressure and not self.pressure._disarm(closing=True):
             event.ignore();return
+        self.weight.stop()
         self.timer.stop(); self._stop_log()
         self._disconnect("encoder"); self._disconnect("imu")
         event.accept()
@@ -1040,9 +1120,12 @@ def main():
     mode.add_argument("--live",action="store_true",help="Enable ground-loading direct pressure output (explicit arm still required)")
     mode.add_argument("--twin",action="store_true",help="Simulate encoder/IMU; exercise pressure workflows without hardware")
     parser.add_argument("--twin-ip",help="Explicit EasyIP emulator IPv4 address; without this --twin is offline")
+    parser.add_argument("--usb-scale",action="store_true",help="Use a real XIAO USB scale with offline --twin; platform and motion sensors remain simulated")
     parser.add_argument("--realistic",action="store_true",help="Use the data-informed offline simulator, with real timing settings")
     parser.add_argument("--scenario",choices=tuple(SCENARIOS),help="Realistic simulator scenario (default nominal)")
     args=parser.parse_args()
+    if args.usb_scale and (not args.twin or args.live or args.twin_ip is not None):
+        parser.error("--usb-scale requires offline --twin, without --twin-ip")
     if (args.realistic or args.scenario is not None) and (not args.twin or args.live or args.twin_ip is not None):
         parser.error("--realistic/--scenario requires offline --twin, without --twin-ip")
     realistic=(args.scenario or "nominal") if (args.realistic or args.scenario is not None) else None
@@ -1054,7 +1137,7 @@ def main():
     if args.twin and args.config is not None:
         config=config.with_name(config.stem+("_realistic_twin" if realistic else "_twin")+config.suffix)
     app=Q.QApplication(sys.argv[:1])
-    w=Tester(config,live=args.live,twin=args.twin,twin_ip=args.twin_ip,realistic=realistic)
+    w=Tester(config,live=args.live,twin=args.twin,twin_ip=args.twin_ip,realistic=realistic,usb_scale=args.usb_scale)
     if args.twin:w.tabs.setCurrentIndex(2)
     w.show()
     w.open_startup_sensor_dialog()

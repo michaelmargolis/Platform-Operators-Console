@@ -1,2 +1,5 @@
 PyQt5>=5.15,<6
 pyserial>=3.5,<4
+
+# Required for D-to-P validation (POC geometry and lookup)
+numpy>=1.24

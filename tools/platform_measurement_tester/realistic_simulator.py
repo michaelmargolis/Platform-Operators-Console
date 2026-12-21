@@ -1,6 +1,6 @@
 """Offline, empirical pressure-response plant. Never sends pressure commands.
 
-Fit to one unloaded platform capture; not a physical/safety model.
+Fit to physical 0 kg and 83 kg payload captures; not a physical/safety model.
 Pressure inputs are commanded mbar, NOT measured muscle pressures.
 """
 import json
@@ -15,13 +15,13 @@ from .measurement import axis_mapping, gravity_up, predict
 MODEL_PATH = Path(__file__).with_name("simulator_model.json")
 KNOTS = (500, 800, 1200, 1600, 2000, 2600, 3200, 4000, 4800, 5200, 6000)
 SCENARIOS = {
-    "nominal": "Fitted unloaded response, lag, hysteresis and encoder contact loss",
+    "nominal": "Fitted 0/83 kg response, lag, hysteresis and encoder contact loss",
     "slow": "Twice the response/creep time; more drift",
     "hysteresis": "Wider synthetic reversal deadband",
     "coupled": "Weaker cross-coupled levelling response",
     "contact": "Earlier 185 mm encoder contact loss and 2 mm re-engagement hysteresis",
     "noise": "Repeatable additional encoder/IMU noise",
-    "holdout-offset": "Low-range response offset measured in the later failed live sweep",
+    "holdout-offset": "Unloaded low-range response offset measured in the later failed live sweep",
     "encoder-drop": "Encoder stops reporting after 8 s of movement",
     "imu-drop": "IMU stops reporting after 8 s of movement",
     "inverted": "Incorrect encoder direction (deliberate diagnostic fault)",
@@ -78,6 +78,20 @@ class RealisticPlant:
         self.contact=True
         self.last_observation=None
 
+    def response(self):
+        """Interpolate measured endpoint responses. Clamp outside observations."""
+        m=self.model
+        other=m.get("loaded_response")
+        if not other:
+            return m
+        mix=max(0.,min(1.,self.payload/other["payload_kg"]))
+        if mix==0:return m
+        if mix==1:return other
+        return {**{k:m[k]+mix*(other[k]-m[k]) for k in
+                   ("play_width_mbar","fast_tau_s","slow_tau_s","slow_fraction","reversible_fraction")},
+                "coefficients":[[a+mix*(b-a) for a,b in zip(row,alt)]
+                                for row,alt in zip(m["coefficients"],other["coefficients"])]}
+
     def advance(self, words, now):
         if len(words)!=6 or any(not math.isfinite(w) or not 0<=w<=6000 for w in words):
             raise ValueError("Expected six simulated pressure words in 0–6000 mbar")
@@ -88,10 +102,10 @@ class RealisticPlant:
         if any(words) and self.movement_start is None:
             self.movement_start=now
         elapsed=0. if self.movement_start is None else now-self.movement_start
-        m=self.model
+        m=self.response()
         s=self.scenario
-        # Additional loads are illustrative only; not fitted or qualified.
-        p=max(0.,words[FL]-self.payload*3.)
+        # Retain legacy model replay; the new model uses measured endpoint fits.
+        p=float(words[FL]) if "loaded_response" in self.model else max(0.,words[FL]-self.payload*3.)
         width=m["play_width_mbar"]*(1.8 if s=="hysteresis" else 1.)
         self.play=max(p-width/2,min(p+width/2,self.play))
         reversible=m.get("reversible_fraction",0.)
@@ -119,8 +133,8 @@ class RealisticPlant:
         # A separate stress variant driven by the residuals of the later
         # physical sweep. It is NOT independent validation or a corrected
         # nominal fit; there are no observations beyond the low range.
-        if s=="holdout-offset":
-            curve=m["holdout_residual_curve"]
+        if s=="holdout-offset" and self.payload==0:
+            curve=self.model["holdout_residual_curve"]
             for (lo,*a0),(hi,*b0) in zip(curve,curve[1:]):
                 if lo<=h<=hi:
                     f=(h-lo)/(hi-lo)
@@ -129,7 +143,7 @@ class RealisticPlant:
                     break
         if h<.2 and max(words)<800:
             h=r=p=0.
-        limit=185. if s=="contact" else m["encoder_limit_mm"]
+        limit=185. if s=="contact" else self.model["encoder_limit_mm"]
         if h>=limit:
             self.contact=False
         elif h<limit-(2. if s=="contact" else .2):

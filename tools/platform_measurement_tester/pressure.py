@@ -45,6 +45,8 @@ class Settings:
     probe: int = 50
     trim_limit: int = 500
     correction: int = 100
+    level_spread_tol: float = 1.0  # preferred max-min estimated spread (mm)
+    level_approach_tol: float = 3.0  # anchor height is measured, not commanded
     preferred_time: float = 90
     relaxed_time: float = 60
     tilt_limit: float = 5
@@ -76,6 +78,7 @@ class Settings:
                 0 < self.flat <= .5 and 0 < self.probe <= self.trim_limit and
                 0 < self.correction <= self.trim_limit and
                 self.preferred_time > 0 and self.relaxed_time > 0 and
+                .5 <= self.level_spread_tol <= 3 and 1 <= self.level_approach_tol <= 5 and
                 .2 < self.tilt_limit <= 10 and self.payload >= 0 and
                 self.plate >= 0 and self.seated_contact >= 0 and 0 < self.slew <= 6000 and
                 20 <= self.discovery_slew <= 6000 and 50 <= self.travel_slew <= 6000):
@@ -97,10 +100,13 @@ class Sample:
     roll: float
     pitch: float
     stable: bool = False
+    heights: tuple = ()  # optional exact FL, FR, RC estimates from synchronized sensors
 
     def __post_init__(self):
         if not all(math.isfinite(x) for x in (self.height, self.roll, self.pitch)):
             raise ValueError("Non-finite measurement")
+        if self.heights and (len(self.heights)!=3 or not all(math.isfinite(x) for x in self.heights)):
+            raise ValueError("Invalid three-point lift estimates")
 
 
 def corrected_manual(top, plate=6, seated_contact=0):
@@ -214,6 +220,9 @@ class Controller:
         self.last_level_height=None
         self.sweep_limit=False
         self.range_result=None
+        self.dtop_plan=None
+        self.dtop_results=[]
+        self.dtop_failures=0
 
     def _request(self, words, action, now):
         if len(words)!=N or any(not 0<=v<=self.cfg.ceiling for v in words):
@@ -259,7 +268,7 @@ class Controller:
                 return travel
             return discovery
         if self.state=="waiting" and valid:
-            if self.action in ("return","distance_return","range_return","scout_return"):
+            if self.action in ("return","distance_return","range_return","scout_return","dtop_return"):
                 if s.height>PARK_SLOW_HEIGHT and min(self.sent)>TRAVEL_PRESSURE_BAND:
                     return travel
             if self.action in ("level_travel","high_seek") and 0<=self.level_index<len(self.targets):
@@ -269,14 +278,22 @@ class Controller:
         return fine
 
     def _event(self, kind, sample, status, now, **extra):
+        if self.mode=="dtop" and self.dtop_plan is not None:
+            point=self.dtop_plan.points[self.level_index] if 0<=self.level_index<len(self.dtop_plan.points) else None
+            extra.update(dtop_file=self.dtop_plan.table.name,dtop_sha256=self.dtop_plan.table.sha256,
+                         dtop_geometry=self.dtop_plan.geometry,dtop_tare_kg=40.,
+                         dtop_equivalent_load_kg=self.dtop_plan.equivalent_load,
+                         dtop_stop_height_mm=self.dtop_plan.stop_height,
+                         dtop_branch=point.direction if point and self.action=="dtop_point" else "",
+                         dtop_compressions=point.compressions if point and self.action=="dtop_point" else ())
         self.events.append(dict(kind=kind, sample=sample, status=status, now=now,
                                 mode=self.mode, action=self.action, cycle=self.cycle,
                                 test_run=self.run_id, calibration_run=self.calibration_run if self.mode=="distance" else "",
                                 calibration_source=self.calibration_source if self.mode=="distance" else "",
-                                event_state="settled" if kind=="distance_step" else self.state,
+                                event_state="settled" if kind in ("distance_step","dtop_step") else self.state,
                                 direction=self.direction, nominal=self.nominal,
                                 level=self.level_index+1 if self.level_index>=0 else "",
-                                target_mm=0 if self.action in ("return","distance_return","range_return","scout_return") else
+                                target_mm=0 if self.action in ("return","distance_return","range_return","scout_return","dtop_return") else
                                 self.targets[self.level_index] if 0<=self.level_index<len(self.targets) else "",
                                 end_height=self.end_height, end_reason=self.end_reason,
                                 goal=self.goal, sent=self.sent,
@@ -353,6 +370,61 @@ class Controller:
         else:
             self._common(0,"sweep",now)
 
+    def start_dtop(self, plan, now, sample):
+        """Direct branch validation; no four-point data, trims or hidden corrections."""
+        if self.state not in ("idle","done") or self.sent!=ZERO:
+            raise ValueError("Return to parked position before starting")
+        if sample is None or not sample.stable or abs(sample.height)>1:
+            raise ValueError("Confirm parked position with fresh, stable zero-datum readings")
+        if max(abs(sample.roll-self.cfg.target_roll),abs(sample.pitch-self.cfg.target_pitch))>self.cfg.tilt_limit:
+            raise ValueError("Parked inclination exceeds test bound")
+        if plan.payload!=self.cfg.payload or plan.ceiling!=self.cfg.ceiling:
+            raise ValueError("Payload or pressure ceiling changed; preview again")
+        if not plan.points or not 0<plan.stop_height<=plan.contact_ceiling<=self.cfg.approx_end-self.cfg.margin:
+            raise ValueError("Invalid validation range")
+        if any(not 0<p.height<plan.stop_height or len(p.words)!=N or
+               any(not 0<=v<self.cfg.ceiling for v in p.words) for p in plan.points):
+            raise ValueError("Invalid validation target or pressure")
+        self.run_id+=1
+        self.mode="dtop"; self.cycle=1
+        self.dtop_plan=plan;self.dtop_results=[];self.dtop_failures=0
+        self.targets=[p.height for p in plan.points]
+        self.contact_ceiling=plan.contact_ceiling
+        self.end_height=None;self.end_reason=""
+        self.level_index=0;self.pending_level=None;self.last_sample=sample
+        self._begin_dtop(now)
+
+    def _begin_dtop(self,now):
+        point=self.dtop_plan.points[self.level_index]
+        self.direction=point.direction
+        self.nominal=point.words[FL]
+        self._request(point.words,"dtop_point",now)
+
+    def _dtop_settled(self,now,s,elapsed):
+        point=self.dtop_plan.points[self.level_index]
+        from .measurement import axis_mapping, gravity_up, predict
+        mapping=axis_mapping("X,Y,Z")
+        heights=predict(s.height,"FL",self.points,gravity_up((s.roll,s.pitch,0),mapping),
+                        gravity_up((0.,0.,0.),mapping))
+        fl,fr,rc=s.heights or tuple(heights[k] for k in ("FL","FR","RC"))
+        mean=(fl+fr+rc)/3
+        spread=max(fl,fr,rc)-min(fl,fr,rc)
+        err=mean-point.height
+        ok=abs(err)<=self.cfg.distance_height_tol and spread<=self.cfg.distance_level_tol
+        if not ok:self.dtop_failures+=1
+        result=dict(target=point.height,direction=point.direction,fl=fl,fr=fr,rc=rc,
+                    mean=mean,error=err,spread=spread,status="within tolerance" if ok else "outside tolerance")
+        self.dtop_results.append(result)
+        self._event("dtop_step",s,result["status"],now,settle_s=elapsed,
+                    dtop_mean_height_mm=mean,dtop_mean_error_mm=err,dtop_min_height_mm=min(fl,fr,rc),
+                    dtop_fl_mm=fl,dtop_fr_mm=fr,dtop_rc_mm=rc,dtop_spread_mm=spread,
+                    height_error_mm=s.height-point.height)
+        # A tracking miss is the result, not an automatic correction or fault.
+        if self.level_index+1==len(self.targets):
+            self.nominal=0; self._request(ZERO,"dtop_return",now)
+        else:
+            self.level_index+=1;self._begin_dtop(now)
+
     def _fail(self, reason, sample, now):
         self._event("fault",sample,reason,now)
         self.hold(reason,True)
@@ -362,7 +434,7 @@ class Controller:
         self.last_sample=live
         if self.state in ("idle","done","fault"):
             return
-        returning=self.state=="waiting" and self.action in ("return","distance_return","range_return","scout_return")
+        returning=self.state=="waiting" and self.action in ("return","distance_return","range_return","scout_return","dtop_return")
         if not returning:
             if live is None:
                 self._fail("Sensor data stale/missing — pressure increases suspended",live,now)
@@ -371,6 +443,9 @@ class Controller:
                 self._fail("Negative lift: check encoder direction and parked datum",live,now)
                 return
             self.neg_since=None
+            if self.mode=="dtop" and live.height>=min(self.contact_ceiling,self.dtop_plan.stop_height):
+                self._fail("D-to-P actual-lift stop/contact margin reached — inspect and save",live,now)
+                return
             if max(abs(live.roll-self.cfg.target_roll),abs(live.pitch-self.cfg.target_pitch))>self.cfg.tilt_limit:
                 self._fail("Inclination exceeds the configured test bound",live,now)
                 return
@@ -439,7 +514,7 @@ class Controller:
             self.state="idle"; self.status="Zero pressure commanded — verify the parked position"
             self._event("return",avg,"zero commanded",now)
             return
-        if self.action in ("distance_return","range_return","scout_return"):
+        if self.action in ("distance_return","range_return","scout_return","dtop_return"):
             if self.action=="scout_return":
                 if (live is not None and avg is not None and avg.stable and abs(avg.height)<=1 and
                         abs(live.height)<=1 and max(abs(live.roll-self.cfg.target_roll),abs(live.pitch-self.cfg.target_pitch))<=self.cfg.tilt_limit):
@@ -453,10 +528,11 @@ class Controller:
             if avg is not None and avg.stable and abs(avg.height)<=1:
                 self.state="done"
                 self.status=("Range check complete — "+self.end_reason+". Confirm parked position." if range_check else
+                             f"D-to-P validation complete; {self.dtop_failures}/{len(self.dtop_results)} outside tolerance. Confirm parked position." if self.action=="dtop_return" else
                              f"Distance sweep complete; {self.distance_failures} outside tolerance. Confirm parked position.")
                 self._event("return",avg,"zero commanded; parked datum verified by encoder",now)
             elif elapsed>=self.cfg.timeout:
-                self._fail("Parked position not confirmed by encoder after "+("range check" if range_check else "distance sweep"),live,now)
+                self._fail("Parked position not confirmed by encoder after "+("range check" if range_check else "D-to-P validation" if self.action=="dtop_return" else "distance sweep"),live,now)
             return
         if avg is None or not avg.stable:
             if elapsed>=self.cfg.timeout:
@@ -472,6 +548,8 @@ class Controller:
             self.state="held"; self.status="Manual pressures held"
         elif a=="sweep":
             self._sweep_point(now,s,elapsed)
+        elif self.mode=="dtop" and a=="dtop_point":
+            self._dtop_settled(now,s,elapsed)
         elif self.mode=="distance":
             self._distance_settled(now,s,elapsed)
         elif a in ("high_seek","high_backoff"):
@@ -720,7 +798,11 @@ class Controller:
         self._event("approach",s,"settled",now,settle_s=elapsed)
         # Refine common pressure without discarding prior differential trim.
         err=target-s.height
-        if abs(err)>1.0 and self.approach_count<8:
+        # Anchor heights need not equal the nominal height exactly. We use
+        # the actual measured height for the D-to-P lookup. If already level
+        # in the existing +/-5 mm approach band, do not chase nominal height.
+        already_level = self.predicted_level_span(s) <= self.cfg.level_spread_tol
+        if abs(err)>self.cfg.level_approach_tol and not (abs(err)<=5 and already_level) and self.approach_count<8:
             d=max(1,self.cfg.step//4)
             if self.approach_previous is None and self.scout_onset is not None:
                 try:
@@ -751,12 +833,26 @@ class Controller:
         self.tolerance=.1
         self.jac=[]
         if self._within(s):
-            self._level_done(now,s,"preferred")
+            self._level_done(now,s,self._level_quality(s))
         else:
             self._probe(now,s,ROLL,"probe_roll")
 
+    def _angle_error(self,s):
+        return max(abs(s.roll-self.cfg.target_roll),abs(s.pitch-self.cfg.target_pitch))
+
+    def _level_quality(self,s):
+        # Same legacy angular qualification envelope; explicitly distinguish
+        # the tighter dimensional target from a useful angular fallback.
+        if self.predicted_level_span(s)<=self.cfg.level_spread_tol and self._angle_error(s)<=.2:
+            return "preferred"
+        return "acceptable" if self._angle_error(s)<=.2 else "unsuccessful"
+
     def _within(self,s):
-        return max(abs(s.roll-self.cfg.target_roll),abs(s.pitch-self.cfg.target_pitch))<=self.tolerance
+        # Stop immediately on a sufficiently level settled observation, even
+        # midway through identifying the two trim axes. Preserve the prior
+        # angular early-acceptance criterion rather than forcing extra searches.
+        return ((self.predicted_level_span(s)<=self.cfg.level_spread_tol and self._angle_error(s)<=.2)
+                or self._angle_error(s)<=self.tolerance)
 
     def _allowed(self,words):
         return (all(0<=v<=self.cfg.ceiling and abs(v-b)<=self.cfg.trim_limit
@@ -777,7 +873,7 @@ class Controller:
             self._distance_finish(now,s,reason)
             return
         self.tolerance=.2
-        self._level_done(now,s,"acceptable" if self._within(s) else "unsuccessful",reason)
+        self._level_done(now,s,self._level_quality(s) if self._within(s) else "unsuccessful",reason)
 
     def _level_result(self,now,s,elapsed):
         self._event("trim",s,"settled",now,settle_s=elapsed)
@@ -785,8 +881,7 @@ class Controller:
         if dt>=self.cfg.preferred_time:
             self.tolerance=.2
         if self._within(s):
-            self._level_done(now,s,"preferred" if max(abs(s.roll-self.cfg.target_roll),
-                                                       abs(s.pitch-self.cfg.target_pitch))<=.1 else "acceptable")
+            self._level_done(now,s,self._level_quality(s))
             return
         if dt>=self.cfg.preferred_time+self.cfg.relaxed_time:
             self._level_done(now,s,"unsuccessful","levelling timeout")
@@ -862,12 +957,10 @@ class Controller:
         if not skip and (max(abs(avg.roll-original["sample"].roll),abs(avg.pitch-original["sample"].pitch))>.05 or abs(avg.height-original["sample"].height)>.2):
             self._event("manual_drift",avg,"changed during manual measurement; recheck",now,manual=manual)
             original["sample"]=avg
-            error=max(abs(avg.roll-self.cfg.target_roll),abs(avg.pitch-self.cfg.target_pitch))
-            original["result"]="preferred" if error<=.1 else "acceptable" if error<=.2 else "unsuccessful"
+            original["result"]=self._level_quality(avg)
             self.status="Settled pose changed. Recheck manual readings before recording."
             raise ValueError("Settled pose changed. Recheck manual heights at current pose and record again")
-        error=max(abs(avg.roll-self.cfg.target_roll),abs(avg.pitch-self.cfg.target_pitch))
-        original["result"]="preferred" if error<=.1 else "acceptable" if error<=.2 else "unsuccessful"
+        original["result"]=self._level_quality(avg)
         if not skip and (manual_top.get("FR") is None or manual_top.get("RC") is None):
             raise ValueError("Enter front-right and rear-centre top heights, or explicitly skip")
         self._event("level",avg,original["result"]+(" (manual skipped)" if skip else ""),now,
@@ -1001,11 +1094,17 @@ class Controller:
             return
         # Complete the two local probe measurements before using their Jacobian.
         if self.action in ("probe_roll","probe_pitch"):
-            old=self.probe_from
-            self.jac.append(((s.roll-old.roll)/self.probe_amount,
-                             (s.pitch-old.pitch)/self.probe_amount))
-            if self.action=="probe_roll":
-                self._probe(now,s,PITCH,"probe_pitch");return
+            if span<=self.cfg.distance_level_tol:
+                # The probe has already achieved the required level. If
+                # only height remains wrong, do not perturb the other axis.
+                # Discard an incomplete response matrix before common lift.
+                self.jac=[]
+            else:
+                old=self.probe_from
+                self.jac.append(((s.roll-old.roll)/self.probe_amount,
+                                 (s.pitch-old.pitch)/self.probe_amount))
+                if self.action=="probe_roll":
+                    self._probe(now,s,PITCH,"probe_pitch");return
         # A tilt probe itself changes lift. Use the measured response
         # before adjusting common pressure, rather than discarding it.
         if len(self.jac)==2 and span>self.cfg.distance_level_tol and (

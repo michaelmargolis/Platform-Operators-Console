@@ -90,6 +90,16 @@ class DistanceTests(unittest.TestCase):
         self.assertEqual(c.calibration_run,anchor_run)
         self.assertEqual(c.run_id,first_run+1)
 
+    def test_skip_second_probe_when_only_height_remains(self):
+        c,now=self.calibrated()
+        c.start("distance",now,Sample(0,0,0,True))
+        c.action="probe_roll";c.probe_amount=50;c.probe_from=Sample(8,.2,.2,True)
+        c.sent=c.goal
+        c._distance_settled(now+5,Sample(8,.01,.02,True),5)
+        self.assertEqual(c.action,"distance_height")
+        self.assertEqual(c.jac,[])
+        self.assertTrue(all(a-b==c.goal[5]-c.sent[5] for a,b in zip(c.goal,c.sent)))
+
     def test_missing_calibration_stale_and_contact_margin(self):
         c=Controller(Settings())
         with self.assertRaises(ValueError):

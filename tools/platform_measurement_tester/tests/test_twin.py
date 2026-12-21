@@ -109,7 +109,7 @@ class TwinGuiTests(unittest.TestCase):
                 rec=w.recording
                 goal=p.controller.goal
                 p._save_test()
-                folder=Path(d)/rec.directory.name
+                folder=Path(d)/rec.export_name()
                 self.assertTrue(saved.called)
                 self.assertEqual((folder/"full.csv").read_bytes(),rec.stream_path.read_bytes())
                 self.assertEqual((folder/"pressure_steps.csv").read_bytes(),rec.steps_path.read_bytes())
@@ -121,7 +121,7 @@ class TwinGuiTests(unittest.TestCase):
                 self.assertEqual(p.controller.goal,goal)
                 self.assertEqual(p.controller.state,"held")
                 p._save_test()
-                self.assertTrue((Path(d)/(rec.directory.name+"_1")/"pressure_steps.csv").is_file())
+                self.assertTrue((Path(d)/(rec.export_name()+"_1")/"pressure_steps.csv").is_file())
                 # Failed fourth point must also expose Save without disarm.
                 p.controller.hold("Synthetic test fault",True);p._refresh()
                 self.assertTrue(p.save_test_btn.isEnabled())
@@ -147,8 +147,11 @@ class TwinGuiTests(unittest.TestCase):
                 with patch.object(QFileDialog,"getOpenFileName",return_value=(str(path),"")):
                     p.load_calibration_btn.click()
                     self.assertIsNone(p.loaded_path)
-                    self.assertIn("payload",w.msg.text())
-                    p.payload.setValue(0)
+                    self.assertEqual(p.run_browser.selected().payload,0)
+                    self.assertEqual(p.run_browser.selected().qualified,3)
+                    self.assertEqual(p.payload.value(),20)
+                    self.assertIn("Review only",w.msg.text())
+                    p.run_browser.hide()
                 # Exercise the actual button and non-native file dialog, not
                 # just a mocked picker or the private slot.
                 seen=[]
@@ -170,7 +173,11 @@ class TwinGuiTests(unittest.TestCase):
                 QTimer.singleShot(100,choose_csv)
                 p.load_calibration_btn.click()
                 self.assertEqual(seen,[True],"Click did not open the Qt file picker")
+                self.assertIsNone(p.loaded_path,w.msg.text())
+                self.assertEqual(p.run_browser.selected().qualified,3)
+                p.run_browser.use_btn.click()
                 self.assertIsNotNone(p.loaded_path,w.msg.text())
+                self.assertEqual(p.payload.value(),0)
                 self.assertEqual(len(p.loaded_calibration["anchors"]),3)
                 self.assertIn("#16803c",p.calibration_label.styleSheet())
                 self.assertFalse(p.armed)
@@ -192,6 +199,7 @@ class TwinGuiTests(unittest.TestCase):
                 # Also allow importing after arming, without moving.
                 with patch.object(QFileDialog,"getOpenFileName",return_value=(str(path),"")):
                     p.load_calibration_btn.click()
+                    p.run_browser.use_btn.click()
                 highest=p.controller.calibration[-1][0]
                 p._start("distance")
                 for _ in range(15000):
@@ -243,8 +251,8 @@ class TwinGuiTests(unittest.TestCase):
 
                 # All controls that can stop or save a run remain outside the
                 # test-specific pages, and remain available on every page.
-                self.assertEqual([p.control_tabs.tabText(i) for i in range(3)],
-                                 ["Pressure","4-point calibration","Distance sweep"])
+                self.assertEqual([p.control_tabs.tabText(i) for i in range(p.control_tabs.count())],
+                                 ["Pressure","4-point calibration","Distance sweep","D-to-P validation"])
                 for button in (p.arm_btn,p.disarm_btn,p.save_test_btn,p.hold_btn,p.floor_btn):
                     self.assertFalse(p.control_tabs.isAncestorOf(button))
                 w.tabs.setCurrentIndex(2)
@@ -316,9 +324,54 @@ class TwinGuiTests(unittest.TestCase):
                 else:self.fail(p.controller.status)
                 self.assertEqual(levels,4)
                 self.assertIn("#16803c",p.level_progress.styleSheet())
-                p._floor()
+                # Review and individual exports at the completed fourth point
+                # must not change the controller, output, or active recording.
+                rec=w.recording
+                stream=rec.stream
+                before=(controller.state,controller.goal,p.sent,controller.run_id)
+                self.assertTrue(w.tabs.isTabEnabled(3))
+                w.tabs.setCurrentIndex(3)
+                self.assertEqual(w.tabs.currentIndex(),3)
+                self.assertEqual(w.table.rowCount(),rec.steps+rec.snapshots)
+                self.assertTrue(w.save_steps.isEnabled())
+                self.assertTrue(w.save_full.isEnabled())
+                self.assertFalse(w.new_capture.isEnabled())
+                self.assertFalse(w.load_btn.isEnabled())
+                self.assertFalse(w.zero_both.isEnabled())
+                for kind,path,button in (("steps",rec.steps_path,w.save_steps),
+                                         ("full",rec.stream_path,w.save_full)):
+                    out=Path(d)/("review_"+kind+".csv")
+                    with patch.object(QFileDialog,"getSaveFileName",return_value=(str(out),"CSV")):
+                        button.click()
+                    self.assertEqual(out.read_bytes(),path.read_bytes())
+                self.assertEqual(sum(r["kind"]=="level" for r in rec.read_steps()),4)
+                self.assertIs(w.recording,rec)
+                self.assertIs(rec.stream,stream)
+                self.assertIs(p.controller,controller)
+                self.assertEqual((controller.state,controller.goal,p.sent,controller.run_id),before)
+                self.assertTrue(p.armed)
+
+                # A modal picker may dispatch timers or other actions: reject
+                # export if the movement state changes before it closes.
+                cancelled=Path(d)/"review_moving.csv"
+                def returning(*args,**kwargs):
+                    p._floor()
+                    return str(cancelled),"CSV"
+                with patch.object(QFileDialog,"getSaveFileName",side_effect=returning):
+                    w.save_steps.click()
+                self.assertFalse(cancelled.exists())
+                self.assertIn("state or session changed",w.msg.text())
                 self.assertEqual(p.level_progress.styleSheet(),"")
+                tick()
+                self.assertTrue(w.tabs.isTabEnabled(3))
+                self.assertFalse(w.save_full.isEnabled())
+                self.assertFalse(w.save_steps.isEnabled())
+                self.assertTrue(w.global_hold.isEnabled())
                 until(lambda:p.controller.state=="idle" and p.sent==(0,)*6)
+                self.assertTrue(w.save_steps.isEnabled())
+                self.assertEqual(w.table.rowCount(),rec.steps+rec.snapshots)
+                self.assertIs(w.recording,rec)
+                w.tabs.setCurrentIndex(2)
                 self.assertTrue(p.distance_btn.isEnabled(),p.calibration_label.text())
                 # Range check starts from parked, reuses discovery, returns
                 # automatically and leaves the usable calibration intact.

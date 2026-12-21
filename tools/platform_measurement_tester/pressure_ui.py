@@ -1,10 +1,14 @@
 """Qt front-end for the direct-pressure engineering tester."""
 from pathlib import Path
+from dataclasses import replace
 import time
-from PyQt5 import QtCore, QtWidgets as Q
+from PyQt5 import QtCore, QtGui, QtWidgets as Q
 from .pressure import Controller, Settings, Sample, FL, ZERO, corrected_manual, slew, interpolate_pressure
 from .festo_link import DEFAULT_IP, FestoLink
-from .distance import level_span, read_calibration
+from .distance import level_span, read_calibration, calibration_source_allowed
+from .saved_runs import default_capture_dir, inspect_csv
+from .saved_runs_ui import SavedRunsDialog
+from .dtop_ui import DtopPage, DTOP_FIELDS, event_fields
 
 PRESSURE_FIELDS = [
     "payload_kg","pressure_mode","pressure_state","pressure_action","pressure_cycle",
@@ -18,18 +22,44 @@ PRESSURE_FIELDS = [
     ("top_mm","contact_mm","lift_mm","minus_encoder_or_estimate_mm")
 ] + ["manual_FR_minus_FL_mm","manual_RC_minus_FL_mm","manual_FL_reference_source",
      "parked_contact_mm","estimated_level_span_mm","manual_or_encoder_span_mm",
-     "distance_height_error_mm","distance_height_tol_mm","distance_level_tol_mm",
-     "distance_adjustment_count","distance_seed_source","pressure_test_run","calibration_run","calibration_source"] + [f"distance_seed_mbar_{i}" for i in range(6)]
+     "distance_height_error_mm","distance_height_tol_mm","distance_level_tol_mm","level_spread_tol_mm","level_approach_tol_mm",
+     "distance_adjustment_count","distance_seed_source","pressure_test_run","calibration_run","calibration_source"] + [f"distance_seed_mbar_{i}" for i in range(6)] + DTOP_FIELDS
 
 
 def sample(row):
     if row["skew_s"]=="":
         return None
     try:
+        hs=tuple(float(row["height_"+k+"_mm"]) for k in ("FL","FR","RC")) if all(row.get("height_"+k+"_mm","")!="" for k in ("FL","FR","RC")) else ()
         return Sample(float(row["encoder_height_mm"]),float(row["roll_delta_deg"]),
-                      float(row["pitch_delta_deg"]),bool(row["stable"]))
+                      float(row["pitch_delta_deg"]),bool(row["stable"]),hs)
     except (ValueError,TypeError):
         return None
+
+
+class BoldTabBar(Q.QTabBar):
+    """Reserve space for the selected font even when a tab is inactive."""
+
+    def tabSizeHint(self,index):
+        size=super().tabSizeHint(index)
+        font=QtGui.QFont(self.font()); font.setBold(True)
+        # QSS padding is 12 px on each side; allow more space for native
+        # style/font rounding. Measure the displayed mnemonic text (&& -> &).
+        text_width=QtGui.QFontMetrics(font).size(QtCore.Qt.TextShowMnemonic,self.tabText(index)).width()
+        size.setWidth(max(size.width(),text_width+36))
+        return size
+
+    def minimumTabSizeHint(self,index):
+        # Scroll if the window is narrow; don't squeeze the bold label.
+        return self.tabSizeHint(index)
+
+
+class BoldTabWidget(Q.QTabWidget):
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setTabBar(BoldTabBar(self))
+        self.setElideMode(QtCore.Qt.ElideNone)
+        self.setUsesScrollButtons(True)
 
 
 class PressureTab(Q.QWidget):
@@ -49,7 +79,8 @@ class PressureTab(Q.QWidget):
         self.recorded_level=None
         self.loaded_path=None
         self.loaded_calibration=None
-        self.calibration_directory=Path.home()
+        self.calibration_directory=default_capture_dir()
+        self.run_browser=None
         self.level_rows={}
         self.level_targets=[]
         self._build()
@@ -88,12 +119,12 @@ class PressureTab(Q.QWidget):
         save=Q.QPushButton("Save settings");save.clicked.connect(self.owner._save_config);br.addWidget(save)
         close=Q.QPushButton("Done");close.clicked.connect(self.config_dialog.accept);br.addWidget(close)
         # Same settings, validation and storage keys; only their placement changes.
-        self.config_tabs=Q.QTabWidget()
+        self.config_tabs=BoldTabWidget()
         box_layout=Q.QVBoxLayout(self.config_box)
         box_layout.addWidget(self.config_tabs)
         groups=(("General",{"ceiling","step","slew","travel_slew","dwell","timeout","approx_end","end_band","margin","flat","tilt_limit"}),
                 ("Levelling",{"discovery_slew","low","probe","trim_limit","correction","preferred_time","relaxed_time",
-                               "plate","seated_contact","target_roll","target_pitch"}),
+                               "plate","seated_contact","target_roll","target_pitch","level_spread_tol","level_approach_tol"}),
                 ("Sweeps",{"cycles","distance_start","distance_end","distance_low_step","distance_mid_step","distance_high_step",
                            "distance_height_tol","distance_level_tol","distance_adjustments"}))
         grids={}
@@ -116,7 +147,9 @@ class PressureTab(Q.QWidget):
             ("flat","Plateau Δ (mm)",.05,.5,.2,2),("tilt_limit","Tilt bound (°)",.3,10,5,1),
             ("probe","Probe (mbar)",10,200,50,0),("trim_limit","Max trim (mbar)",50,1500,500,0),
             ("correction","Max trim step (mbar)",10,500,100,0),("preferred_time","±0.1° time (s)",10,300,90,0),
-            ("relaxed_time","±0.2° extra (s)",10,300,60,0),("plate","Plate offset (mm)",0,30,6,1),
+            ("relaxed_time","±0.2° extra (s)",10,300,60,0),
+            ("level_spread_tol","Preferred level spread (mm)",.5,3,1,1),
+            ("level_approach_tol","Anchor approach ±mm",1,5,3,1),("plate","Plate offset (mm)",0,30,6,1),
             ("seated_contact","Parked contact gap (mm)",0,100,0,1),("target_roll","Level roll ref. (°)",-15,15,0,2),
             ("target_pitch","Level pitch ref. (°)",-15,15,0,2),
             ("distance_start","Start height (mm)",10,350,10,1),
@@ -136,6 +169,8 @@ class PressureTab(Q.QWidget):
             w=self._spin(lo,hi,default,dec);self.inputs[key]=w
             grid.addWidget(Q.QLabel(label),row,col);grid.addWidget(w,row,col+1)
         self.inputs["distance_end"].setSpecialValueText("Auto")
+        self.inputs["level_spread_tol"].setToolTip("Preferred estimated maximum difference among FL, FR and rear-centre lift. Stop on a settled result within this spread; the existing angular acceptance remains an acceptable fallback.")
+        self.inputs["level_approach_tol"].setToolTip("Four-point calibration only: stop refining the nominal height within this band. Actual measured height is used for the anchor. Highest-point contact recovery is unchanged.")
         for grid,count in counts.items():grid.setRowStretch((count+1)//2,1)
 
         # Shared live monitoring remains visible whichever test is selected.
@@ -174,7 +209,7 @@ class PressureTab(Q.QWidget):
         p.addWidget(self.feedback,3,0,1,7)
 
         # Test-specific widgets retain their original handlers and attributes.
-        self.control_tabs=Q.QTabWidget()
+        self.control_tabs=BoldTabWidget()
         layout.addWidget(self.control_tabs,1)
         self.pressure_page=Q.QWidget();self.level_page=Q.QWidget();self.distance_page=Q.QWidget()
         for page,name in ((self.pressure_page,"Pressure"),(self.level_page,"4-point calibration"),
@@ -271,9 +306,14 @@ class PressureTab(Q.QWidget):
         distance_layout.addWidget(source_box)
         source=Q.QVBoxLayout(source_box)
         source.setContentsMargins(6,4,6,4);source.setSpacing(3)
-        self.load_calibration_btn=Q.QPushButton("Load calibration CSV…")
+        self.load_calibration_btn=Q.QPushButton("Open calibration CSV…")
         self.load_calibration_btn.clicked.connect(self._load_calibration)
-        source.addWidget(self.load_calibration_btn)
+        chooser=Q.QHBoxLayout()
+        chooser.addWidget(self.load_calibration_btn)
+        self.browse_calibration_btn=Q.QPushButton("Open saved runs…")
+        self.browse_calibration_btn.clicked.connect(self._browse_saved_runs)
+        chooser.addWidget(self.browse_calibration_btn)
+        source.addLayout(chooser)
         self.calibration_label=Q.QLabel("Load a saved CSV or record levelling points")
         self.calibration_label.setWordWrap(True)
         source.addWidget(self.calibration_label)
@@ -295,6 +335,8 @@ class PressureTab(Q.QWidget):
         self.distance_btn.clicked.connect(lambda:self._start("distance"))
         distance_layout.addWidget(self.distance_btn)
         distance_layout.addStretch()
+        self.dtop_page=DtopPage(self)
+        self.control_tabs.addTab(self.dtop_page,"D-to-P validation")
 
         # Global actions are never hidden by the selected pressure subtab.
         controls=Q.QHBoxLayout();layout.addLayout(controls)
@@ -305,6 +347,7 @@ class PressureTab(Q.QWidget):
         for attr,label,fn in (("hold_btn","Hold / abort test",self._hold),("floor_btn","Return to parked position",self._floor)):
             b=Q.QPushButton(label);b.clicked.connect(fn);setattr(self,attr,b);controls.addWidget(b)
         for w in self.inputs.values():w.valueChanged.connect(self._summary)
+        self.payload.valueChanged.connect(lambda *_:self._refresh())
         for key in ("distance_start","distance_end","margin"):
             self.inputs[key].valueChanged.connect(lambda *_:self._refresh())
         self._summary()
@@ -352,50 +395,121 @@ class PressureTab(Q.QWidget):
         now=time.monotonic()
         return now,sample(self.owner._row(now)),sample(self.owner._row(now,True))
 
-    def _read_calibration(self,path,cfg):
+    def _read_calibration(self,path,cfg,run_id=None):
         return read_calibration(path,cfg,simulated=self.twin,points=self.owner.points,
                                 axis_map=self.owner.map_text,channel=self.owner.ch.value(),
-                                lookup=interpolate_pressure)
+                                lookup=interpolate_pressure,run_id=run_id)
+
+    def _browser(self):
+        if self.run_browser is None:
+            self.run_browser=SavedRunsDialog(self)
+        return self.run_browser
+
+    def _browse_saved_runs(self):
+        if not self._can_export_copies():
+            self.owner._notice("Wait for a paused test before browsing saved runs.")
+            return
+        dialog=self._browser()
+        dialog.scan()
+        dialog.show();dialog.raise_();dialog.activateWindow()
 
     def _load_calibration(self):
-        if self.armed and not self.sweep_btn.isEnabled():
-            message="Return to the parked position before loading calibration"
-            self.owner._notice(message)
-            Q.QMessageBox.warning(self,"Load calibration CSV",message)
+        """Inspect first; no change to active calibration, payload or output."""
+        if not self._can_export_copies():
+            self.owner._notice("Wait for a paused test before opening a CSV.")
             return
         self.owner._notice("Select the saved pressure_steps.csv in the file picker.")
         try:
-            # Use Qt's own dialog, parented to the top-level tester window.
-            # On Windows the native file picker can fail to appear or take focus.
-            path,_=Q.QFileDialog.getOpenFileName(
-                self.window(),"Load levelling pressure_steps.csv",
-                str(self.calibration_directory),"CSV files (*.csv)",
-                options=Q.QFileDialog.DontUseNativeDialog)
+            parent=self.run_browser if self.run_browser and self.run_browser.isVisible() else self.window()
+            path,_=Q.QFileDialog.getOpenFileName(parent,"Inspect levelling pressure_steps.csv",
+                str(self.calibration_directory),"CSV files (*.csv)",options=Q.QFileDialog.DontUseNativeDialog)
             if not path:
-                self.owner._notice("Calibration load cancelled; current calibration unchanged.")
+                self.owner._notice("Calibration review cancelled; current calibration unchanged.")
                 return
+            if not self._can_export_copies():
+                raise ValueError("Test state changed; wait for a pause and open again.")
+            dialog=self._browser()
+            dialog.open_file(path)
             self.calibration_directory=Path(path).parent
-            cfg=self.controller.cfg if self.armed else self.settings()
-            data=self._read_calibration(path,cfg)
+            dialog.show();dialog.raise_();dialog.activateWindow()
+            self.owner._notice("Review only — select the run and click Use for distance sweep to activate it.")
+        except Exception as ex:
+            message=f"{type(ex).__name__}: {ex}"
+            self.owner._notice(f"Cannot open calibration: {message}")
+            Q.QMessageBox.warning(self.window(),"Cannot open calibration",message)
+        finally:
+            self._refresh()
+
+    def _activation_block(self,run):
+        if run is None:return "Select a run."
+        if run.blocked:return run.blocked[0]
+        if self.armed and not (self.controller.state in ("idle","done") and self.sent==ZERO):
+            return "Return to parked before applying a calibration."
+        if self.armed and abs(self.controller.cfg.payload-run.payload)>.001:
+            return f"Payload differs ({self.controller.cfg.payload:g} vs {run.payload:g} kg). Park and disarm to change it."
+        if not self.armed and self.owner.recording:
+            return "Stop the recording before applying a calibration."
+        if not calibration_source_allowed(run.source, self.twin):
+            return "Simulated calibration cannot drive the live platform. Review only."
+        return ""
+
+    def _activation_config(self,run):
+        issue=self._activation_block(run)
+        if issue:raise ValueError(issue)
+        cfg=self.controller.cfg if self.armed else self.settings()
+        if not self.armed:
+            if not self.payload.minimum()<=run.payload<=self.payload.maximum() or abs(round(run.payload,self.payload.decimals())-run.payload)>.001:
+                raise ValueError("Recorded payload cannot be represented in the Payload field.")
+            cfg=replace(cfg,payload=run.payload)
+        return cfg
+
+    def _activate_review(self,run):
+        """Apply only an explicitly reviewed, revalidated run; no movement."""
+        parent=self.run_browser or self.window()
+        try:
+            cfg=self._activation_config(run)
+            # The same run and data must still be present after review.
+            def current_run():
+                return next((r for r in inspect_csv(run.path) if r.run==run.run),None)
+            if current_run()!=run:
+                raise ValueError("Saved run changed; reopen the CSV and review it again.")
+            data=self._read_calibration(run.path,cfg,run.run)
+            if Q.QMessageBox.question(parent,"Use saved calibration",
+                f"Use run {run.run} with {len(data['anchors'])} qualified anchors for {run.payload:g} kg? "
+                + ("Physical calibration in the simulator; simulated response may differ from the captured platform. "
+                   if self.twin and run.source=="physical" else
+                   "Simulated calibration for workflow testing. " if self.twin else
+                   "Confirm the actual payload and measuring arrangement match the capture. ")
+                + ("The Payload field will be set to the recorded value. " if not self.armed else "")
+                + "No movement will be requested.",
+                Q.QMessageBox.Yes|Q.QMessageBox.No,Q.QMessageBox.No)!=Q.QMessageBox.Yes:
+                return False
+            use_seeds=False
             if len(data["seeds"])>len(data["anchors"]):
                 extra=", ".join(f"{h:.1f}" for h,w in data["seeds"] if (h,w) not in data["anchors"])
-                if Q.QMessageBox.question(self,"Provisional pressure estimates",
+                use_seeds=Q.QMessageBox.question(parent,"Provisional pressure estimates",
                     f"Use the initial settled readings at {extra} mm for pressure estimates? "
                     "They were not confirmed at manual recording. This may extend the sweep range. "
-                    "No uses only confirmed points.",Q.QMessageBox.Yes|Q.QMessageBox.No,Q.QMessageBox.No)==Q.QMessageBox.Yes:
-                    data["selected_seeds"]=data["seeds"]
+                    "No uses only confirmed points.",Q.QMessageBox.Yes|Q.QMessageBox.No,Q.QMessageBox.No)==Q.QMessageBox.Yes
+            # Modal confirmations dispatch timers: recheck state, settings,
+            # selected run, and all original import constraints before commit.
+            actual_cfg=self._activation_config(run)
+            if actual_cfg!=cfg or current_run()!=run or self._read_calibration(run.path,actual_cfg,run.run)!=data:
+                raise ValueError("Configuration or saved calibration changed; review and apply again.")
+            if use_seeds:data["selected_seeds"]=data["seeds"]
             if self.armed:self.controller.use_calibration(data)
-            self.loaded_path=Path(path)
+            else:self.payload.setValue(run.payload)
+            self.loaded_path=run.path
             self.loaded_calibration=data
-            self.owner._notice(f"Loaded {len(data['anchors'])} qualified anchors from {data['source']}. "
-                               + ("No low scout data; low-height pressure seed is approximate. " if data["provisional"] else "")
-                               + "Confirm the same platform, payload and measuring arrangement before sweeping.")
+            self.calibration_directory=run.path.parent
+            self.owner._notice(f"Selected {len(data['anchors'])} qualified anchors for {run.payload:g} kg from {data['source']}.")
+            self.owner.tabs.setCurrentWidget(self)
+            self.control_tabs.setCurrentWidget(self.distance_page)
+            return True
         except Exception as ex:
-            # A dialog or parser failure must not silently disappear into Qt's
-            # signal handler (especially when launched without a console).
-            message=f"{type(ex).__name__}: {ex}"
-            self.owner._notice(f"Cannot load calibration: {message}")
-            Q.QMessageBox.warning(self.window(),"Cannot load calibration",message)
+            self.owner._notice(f"Cannot use calibration: {ex}")
+            Q.QMessageBox.warning(parent,"Cannot use calibration",str(ex))
+            return False
         finally:
             self._refresh()
 
@@ -414,7 +528,9 @@ class PressureTab(Q.QWidget):
             message=("Simulated encoder and IMU only. " +
                      ("Confirm the endpoint is an isolated EasyIP emulator, NOT a physical Festo: "+self.owner.twin_ip
                       if self.owner.twin_ip else "Offline test; no network output.") +
-                     " All measurements are synthetic. Arm starts recording." if self.twin else
+                     (" Encoder, IMU and pressure measurements are synthetic; USB scale readings may be physical. "
+                      "Arm starts recording." if self.owner.usb_scale else
+                      " All measurements are synthetic. Arm starts recording.") if self.twin else
                      "Confirm at the parked position, FL encoder zero/inversion and verified IMU level reference; "
                      "ground-loading valve 5 = FL, valve 0 = FR; target IP and pressure/travel/tilt limits approved; "
                      "secured ballast, nobody on or near platform, physical E-stop ready, all other senders stopped. "
@@ -437,8 +553,10 @@ class PressureTab(Q.QWidget):
             self.last_actual=None
             if self.loaded_path is not None:
                 try:
-                    data=self._read_calibration(self.loaded_path,cfg)
-                    if self.loaded_calibration and self.loaded_calibration.get("selected_seeds"):
+                    data=self._read_calibration(self.loaded_path,cfg,self.loaded_calibration["run"])
+                    if any(data[k]!=self.loaded_calibration[k] for k in ("anchors","seeds","scout","end","reason","utc","payload","measurement_source")):
+                        raise ValueError("Calibration or applicable bounds changed; review and apply the CSV again")
+                    if self.loaded_calibration.get("selected_seeds"):
                         if self.loaded_calibration["selected_seeds"]!=data["seeds"]:
                             raise ValueError("Calibration changed; reload the CSV")
                         data["selected_seeds"]=data["seeds"]
@@ -501,11 +619,15 @@ class PressureTab(Q.QWidget):
     def _test_recording(self):
         return self.owner.recording or self.owner.current or self.owner._selected_session()
 
+    def _can_export_copies(self):
+        # Shared by the bundled and individual CSV export buttons.
+        return not self.armed or self.controller.state in (
+            "idle","held","fault","manual_measure","next_level","done")
+
     def _can_save_test(self):
         rec=self._test_recording()
         return bool(rec is not None and (rec.stream_path.is_file() or rec.steps_path.is_file()) and
-                    (not self.armed or self.controller.state in
-                     ("idle","held","fault","manual_measure","next_level","done")))
+                    self._can_export_copies())
 
     def _update_save_button(self):
         self.save_test_btn.setEnabled(self._can_save_test())
@@ -514,7 +636,7 @@ class PressureTab(Q.QWidget):
         if not self._can_save_test():
             return
         rec=self._test_recording()
-        destination=Q.QFileDialog.getExistingDirectory(self,"Save test CSVs — select destination folder",str(Path.home()))
+        destination=Q.QFileDialog.getExistingDirectory(self,"Save test CSVs — select destination folder",str(default_capture_dir()),options=Q.QFileDialog.ShowDirsOnly|Q.QFileDialog.DontUseNativeDialog)
         if not destination:
             return
         # Modal file dialog runs timers. Recheck state and recording identity.
@@ -656,27 +778,36 @@ class PressureTab(Q.QWidget):
         self.owner._enable_controls();self._refresh()
 
     def meta(self,now):
-        if not self.armed:return {}
+        extra=self.owner.weight.meta(now) if hasattr(self.owner,"weight") else {}
+        if not self.armed:return dict(extra,payload_kg=self.payload.value())
         c=self.controller
         d=dict(payload_kg=c.cfg.payload,pressure_mode=c.mode,pressure_state=c.state,
                pressure_action=c.action,pressure_direction=c.direction,pressure_cycle=c.cycle or "",
                pressure_test_run=c.run_id or "",calibration_run=c.calibration_run if c.mode=="distance" else "",
                calibration_source=c.calibration_source if c.mode=="distance" else "",
                pressure_nominal_mbar=c.nominal,pressure_level=c.level_index+1 if c.level_index>=0 else "",
-               pressure_target_height_mm=0 if c.action in ("return","distance_return","range_return","scout_return") else
+               pressure_target_height_mm=0 if c.action in ("return","distance_return","range_return","scout_return","dtop_return") else
                c.targets[c.level_index] if 0<=c.level_index<len(c.targets) else "",
                pressure_status=c.status,contact_endpoint_mm=c.end_height if c.end_height is not None else "",
                contact_endpoint_reason=c.end_reason,contact_range_ceiling_mm=c.contact_ceiling,
                plate_thickness_mm=c.cfg.plate,seated_contact_mm=c.cfg.seated_contact,
                parked_contact_mm=c.cfg.seated_contact,
                distance_height_tol_mm=c.cfg.distance_height_tol,distance_level_tol_mm=c.cfg.distance_level_tol,
-               level_target_roll_deg=c.cfg.target_roll,level_target_pitch_deg=c.cfg.target_pitch)
+               level_target_roll_deg=c.cfg.target_roll,level_target_pitch_deg=c.cfg.target_pitch,
+               level_spread_tol_mm=c.cfg.level_spread_tol,level_approach_tol_mm=c.cfg.level_approach_tol)
         if c.mode=="distance":
             d.update(distance_seed_source=c.distance_seed_source,distance_adjustment_count=c.distance_count)
             d.update({f"distance_seed_mbar_{i}":v for i,v in enumerate(c.distance_seed)})
             if c.last_sample is not None and 0<=c.level_index<len(c.targets):
                 target=0 if c.action in ("return","distance_return","scout_return") else c.targets[c.level_index]
                 d["distance_height_error_mm"]=c.last_sample.height-target
+        if c.mode=="dtop" and c.dtop_plan:
+            plan=c.dtop_plan
+            pt=plan.points[c.level_index] if 0<=c.level_index<len(plan.points) and c.action=="dtop_point" else None
+            d.update(event_fields(dict(dtop_file=plan.table.name,dtop_sha256=plan.table.sha256,
+                       dtop_geometry=plan.geometry,dtop_tare_kg=40.,dtop_equivalent_load_kg=plan.equivalent_load,
+                       dtop_stop_height_mm=plan.stop_height,dtop_branch=pt.direction if pt else "",
+                       dtop_compressions=pt.compressions if pt else ())))
         if c.last_sample is not None:
             d["estimated_level_span_mm"]=c.predicted_level_span(c.last_sample)
             d["encoder_contact_status"]="near limit / unverified" if c.last_sample.height>=c.contact_ceiling else "within configured range"
@@ -684,6 +815,7 @@ class PressureTab(Q.QWidget):
         d.update({f"goal_mbar_{i}":v for i,v in enumerate(c.goal)})
         actual=self.link.actual(now)
         if actual is not None:d.update({f"read_mbar_{i}":v for i,v in enumerate(actual)})
+        d.update(extra)
         return d
 
     def _write_events(self,now,row,avg):
@@ -706,6 +838,8 @@ class PressureTab(Q.QWidget):
                         distance_seed_source=e.get("distance_seed_source",""),
                         distance_height_error_mm=e.get("height_error_mm",""),
                         distance_adjustment_count=e.get("distance_adjustments",""))
+            if e["mode"]=="dtop":
+                data.update(event_fields(e))
             if s is not None:
                 data.update(encoder_height_mm=s.height,roll_delta_deg=s.roll,pitch_delta_deg=s.pitch,stable=s.stable,
                             estimated_level_span_mm=self.controller.predicted_level_span(s),
@@ -736,6 +870,13 @@ class PressureTab(Q.QWidget):
                         hs=[fl,manual["FR"][2],manual["RC"][2]]
                         data["manual_or_encoder_span_mm"]=max(hs)-min(hs)
             self.owner.recording.step(data)
+            if e["mode"]=="dtop" and e["kind"]=="return":
+                self.dtop_page.status.setText(self.controller.status)
+            if e["kind"]=="dtop_step":
+                self.dtop_page.rows.append(dict(target=e["target_mm"],direction=e["direction"],
+                    fl=e["dtop_fl_mm"],fr=e["dtop_fr_mm"],rc=e["dtop_rc_mm"],
+                    mean=e["dtop_mean_height_mm"],error=e["dtop_mean_error_mm"],spread=e["dtop_spread_mm"],
+                    status=e["status"]))
             # UI-only view of successfully logged results. In particular,
             # distinguish a settled result from a recorded calibration point.
             if e["mode"]=="level" and e["level"] in (1,2,3,4):
@@ -816,9 +957,15 @@ class PressureTab(Q.QWidget):
         self.sweep_btn.setEnabled(armed and state in ("idle","done") and self.sent==ZERO)
         self.level_btn.setEnabled(self.sweep_btn.isEnabled())
         self.range_btn.setEnabled(self.sweep_btn.isEnabled())
-        self.load_calibration_btn.setEnabled(not armed or self.sweep_btn.isEnabled())
-        self.load_calibration_btn.setToolTip("Choose a saved pressure_steps.csv" if self.load_calibration_btn.isEnabled()
-                                            else "Return to the parked position before loading calibration")
+        paused=self._can_export_copies()
+        self.load_calibration_btn.setEnabled(paused)
+        self.browse_calibration_btn.setEnabled(paused)
+        self.load_calibration_btn.setToolTip("Inspect a CSV without changing the active calibration" if paused
+                                            else "Wait for a paused test before opening a CSV")
+        if hasattr(self.owner,"saved_runs_btn"):
+            self.owner.saved_runs_btn.setEnabled(paused)
+        if self.run_browser and self.run_browser.isVisible():
+            self.run_browser.update_controls()
         if armed and c.mode=="distance" and state=="fault" and not c.calibration:
             self.loaded_path=None;self.loaded_calibration=None
         data=self.loaded_calibration if not armed else None
@@ -830,14 +977,21 @@ class PressureTab(Q.QWidget):
             start=self.inputs["distance_start"].value()
             provisional=bool(c.seed_points if armed else data.get("selected_seeds"))
             source=c.calibration_source if armed else data["source"]
-            note=f"{qualified} confirmed; {start:g}–{high:.1f} mm" + (" · Loaded CSV" if source else " · Current test")
+            payload=c.cfg.payload if armed else data["payload"]
+            note=f"{payload:g} kg · {qualified}/4 confirmed; {start:g}–{high:.1f} mm" + (" · Loaded CSV" if source else " · Current test")
+            if self.twin and source and self.loaded_calibration and self.loaded_calibration.get("measurement_source")=="physical":
+                note+=" · Physical capture in simulation"
             if provisional:note+=" · provisional seeds enabled"
             if start>high:note+=f" · start exceeds usable end; edit Sweeps"
-            if not armed:note+=" · Arm to use"
+            mismatch=not armed and abs(payload-self.payload.value())>.001
+            if mismatch:note+=" · Payload differs — review and apply again"
+            elif not armed:note+=" · Arm to use"
             self.calibration_label.setText(note)
-            self.calibration_label.setStyleSheet("color:#a14a00;font-weight:bold;" if provisional or start>high else "color:#16803c;font-weight:bold;" if source else "")
+            self.calibration_label.setStyleSheet("color:#a14a00;font-weight:bold;" if provisional or start>high or mismatch else "color:#16803c;font-weight:bold;" if source else "")
             self.calibration_label.setToolTip(source or "Current four-point test")
-            self.calibration_filename.setText(Path(source).name if source else "Current four-point test")
+            active=self.loaded_calibration if source and self.loaded_calibration else None
+            date=(active.get("utc","").replace("T"," ")[:19]+" UTC · ") if active and active.get("utc") else ""
+            self.calibration_filename.setText(date+(source or "Current four-point test"))
             self.calibration_filename.setToolTip(source)
         else:
             self.calibration_label.setText("Load a saved CSV or record levelling points")
@@ -879,6 +1033,14 @@ class PressureTab(Q.QWidget):
                         f"Adjustment {c.distance_count}/{c.cfg.distance_adjustments} · Height error: {err}\n"
                         f"Phase: {c.action.replace('_',' ')} · {c.distance_failures} points outside tolerance")
                 self.level_progress.setToolTip(c.distance_seed_source)
+            elif c.mode=="dtop":
+                if state=="fault" or state=="held":
+                    self.level_progress.setText(f"D-to-P stopped | {len(c.dtop_results)} recorded | Save test CSVs")
+                elif c.action in ("dtop_return","return") or state=="done":
+                    self.level_progress.setText(c.status)
+                else:
+                    self.level_progress.setText(f"D-to-P {c.level_index+1}/{len(c.targets)} | {c.direction} | target {c.targets[c.level_index]:g} mm | {c.dtop_failures} outside tolerance")
+                self.level_progress.setToolTip(c.status)
             elif c.mode=="range":
                 if c.range_result is not None:
                     h,p,reason=c.range_result
@@ -914,6 +1076,7 @@ class PressureTab(Q.QWidget):
         else:
             self.range_result_label.setText("Run from parked to check the encoder plateau. Equal pressures; no levelling.")
         self._refresh_level_table()
+        self.dtop_page.refresh()
         self._colour_level_progress()
         self._update_save_button()
 
@@ -935,7 +1098,8 @@ class PressureTab(Q.QWidget):
                 color="#b91c1c"
             elif c.state=="waiting" and c.action not in ("return","distance_return","scout_return"):
                 color="#c45a00"
-        elif self.armed and c.mode=="distance" and c.state=="fault":color="#b91c1c"
+        elif self.armed and c.mode in ("distance","dtop") and c.state=="fault":color="#b91c1c"
+        elif self.armed and c.mode=="dtop" and c.state=="waiting":color="#c45a00"
         elif self.armed and c.mode=="range":
             if c.state=="waiting":color="#c45a00"
             elif c.state=="fault":color="#b91c1c"

@@ -33,6 +33,24 @@ class RealisticCoreTests(unittest.TestCase):
         self.assertLess(down.height,up.height)
         self.assertLess(p.advance((0,)*6,300).height,1)
 
+    def test_measured_load_model_and_fixture(self):
+        m=load_model()
+        self.assertEqual(len(m["training_sessions"]),2)
+        self.assertEqual(m["loaded_response"]["payload_kg"],83)
+        self.assertEqual(m["loaded_fixture"]["payload"],83)
+        a,b,c=RealisticPlant(payload=0),RealisticPlant(payload=41.5),RealisticPlant(payload=83)
+        for plant in (a,b,c):plant.advance((0,)*6,0)
+        vals=[plant.advance((3000,)*6,120).height for plant in (a,b,c)]
+        self.assertGreater(vals[0],vals[-1])
+        self.assertTrue(vals[-1]<vals[1]<vals[0],vals)
+        d=RealisticPlant(payload=120)
+        d.advance((0,)*6,0)
+        self.assertEqual(d.advance((3000,)*6,120).height,vals[-1])
+        # 83 kg approached the pressure ceiling below the encoder limit.
+        c.advance((6000,)*6,240)
+        self.assertTrue(c.last_observation.contact)
+        self.assertLess(c.last_observation.height,m["encoder_limit_mm"])
+
     def test_lag_memory_and_repeatability(self):
         for scenario in ("nominal","noise"):
             a,b=RealisticPlant(scenario),RealisticPlant(scenario)
