@@ -25,9 +25,10 @@ class Link:
     def receive(self, prefixes, timeout=15):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            part = self.port.readline()
-            if part:
-                self.pending.extend(part)
+            if b"\n" not in self.pending:
+                part = self.port.readline()
+                if part:
+                    self.pending.extend(part)
             while b"\n" in self.pending:
                 line, _, rest = self.pending.partition(b"\n")
                 self.pending[:] = rest
@@ -39,20 +40,44 @@ class Link:
         raise TimeoutError("No expected response from scale. Check USB/firmware.")
 
     def attach(self):
-        # Interrupt existing live loop or previous command server.
-        self.port.write(b"\x03")
-        time.sleep(0.15)
-        self.port.write(b"\x03\r\n")
-        time.sleep(0.35)
+        # A Nano may reset when the USB serial port opens. An already running
+        # MicroPython server can also answer directly. Never tare on attach.
+        time.sleep(2.0)
         self.port.reset_input_buffer()
         self.pending.clear()
-        code = "try:\n usb\nexcept NameError:\n from scale_proto_v2 import usb\nusb()"
-        self.port.write(("exec(" + repr(code) + ")\r\n").encode())
-        print(self.receive(("OK,READY,2,",)))
+        status = None
+        for timeout in (1.5, 1.0):
+            self.port.write(b"STATUS\r\n")
+            try:
+                status = self.receive(("OK,STATUS,2,",), timeout=timeout)
+                break
+            except TimeoutError:
+                pass
+        if status:
+            fields = status.split(",")
+            if len(fields) != 10 or fields[3] not in ("nano", "samd", "rp2"):
+                raise RuntimeError("Unsupported scale status: " + status)
+            self.platform = fields[3]
+        else:
+            # Fall back to the original MicroPython REPL startup.
+            self.port.write(b"\x03")
+            time.sleep(0.15)
+            self.port.write(b"\x03\r\n")
+            time.sleep(0.35)
+            self.port.reset_input_buffer()
+            self.pending.clear()
+            self.port.write(b"from scale_proto_v2 import usb; usb()\r\n")
+            ready = self.receive(("OK,READY,2,",))
+            self.platform = ready.split(",")[-1]
+            if self.platform not in ("samd", "rp2", "nano"):
+                raise RuntimeError("Unsupported scale: " + ready)
+        print("OK,READY,2," + self.platform)
 
     def request(self, command):
         self.port.write((command + "\r\n").encode("ascii"))
-        return self.receive(("OK,", "ERR,", "DATA,"))
+        verb = command.split()[0].upper()
+        prefix = "DATA," if verb == "READ" else "OK," + verb
+        return self.receive((prefix, "ERR,"))
 
     def read(self):
         row = self.request("READ")
@@ -185,7 +210,7 @@ def main():
                 # An interrupted READ may still be running. Ctrl-C returns
                 # the board to REPL without issuing a new measurement.
                 try:
-                    ser.write(b"\x03")
+                    ser.write(b"EXIT\r\n" if link.platform == "nano" else b"\x03")
                 except serial.SerialException:
                     pass
 
