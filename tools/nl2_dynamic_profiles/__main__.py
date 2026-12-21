@@ -1,4 +1,4 @@
-# __main__.py ver 2
+# __main__.py ver 3
 """Offline dynamic-profile batch. Use from a complete POC repository root."""
 from __future__ import annotations
 import argparse
@@ -23,7 +23,7 @@ def parser():
     p.add_argument('--platforms',choices=('both','chair_v3','platform_v2'),default='both')
     p.add_argument('--output',type=Path,default=Path('studies/nl2/dynamic_profiles'))
     p.add_argument('--list',action='store_true',help='Validate/discover input metadata without running optimisation')
-    p.add_argument('--cue',choices=('auto','current','euler','sine','gravity'),default='auto',help='Auto retains current cue unless full-turn evidence: compares sine/gravity; Euler remains baseline and an explicit option')
+    p.add_argument('--cue',choices=('auto','current','euler','sine','gravity','sine_guarded'),default='auto',help='Auto retains current cue unless full-turn evidence: compares sine/gravity; sine_guarded explicitly selects roll-only vertical blending')
     p.add_argument('--variant',help='Optional existing base variant label (one park only), read-only')
     p.add_argument('--fit-all',action='store_true',help='Use every run for fitting; explicitly forfeits held-out validation')
     p.add_argument('--evaluations',type=int,default=420,help='Bounded static seed search budget per park/platform')

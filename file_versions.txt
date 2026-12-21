@@ -1,6 +1,6 @@
-#file_versions.txt  ver 257
-# Global release: v258
-# Runtime versions are derived from runtime_dependencies.txt (POC v258; Analyzer v258)
+#file_versions.txt  ver 258
+# Global release: v259
+# Runtime versions are derived from runtime_dependencies.txt (POC v259; Analyzer v259)
 # Relative path | expected version
 .gitattributes|1
 config/platforms.py|9
@@ -92,7 +92,7 @@ requirements.txt|3
 poc.py|6
 poc_config.json|10
 app_versions.py|1
-runtime_dependencies.txt|15
+runtime_dependencies.txt|16
 version_check.py|7
 raspi/setup-console.sh|16
 raspi/start_console.sh|6
@@ -126,9 +126,9 @@ tools/spacecoaster_restart_test.py|1
 tools/poc_sim_swap_test.py|1
 kinematics/kinematics_V3.py|5
 create_poc_handover_zip.py|22
-changelog.txt|101
+changelog.txt|102
 README.md|26
-file_versions.txt|257
+file_versions.txt|258
 tests/test_parking_workflow.py|1
 tests/test_parking_poc.py|4
 tests/test_twin_extension_v150.py|2
@@ -162,8 +162,8 @@ tests/test_nl2_ride_completion_v169.py|2
 tests/test_nl2_multitrain_v170.py|2
 tests/test_nl2_multistation_v171.py|2
 tests/test_nl2_angular_washout_v172.py|3
-sims/nolimits2/ride_config.py|8
-sims/nolimits2/angular_cues.py|1
+sims/nolimits2/ride_config.py|9
+sims/nolimits2/angular_cues.py|2
 tests/test_ride_variants_v176.py|4
 tests/test_ride_labels_v177.py|1
 core/platform_geometry.py|5
@@ -179,7 +179,7 @@ tests/test_variant_store_v178.py|2
 tools/migrate_nl2_variants.py|1
 tools/sim_player/__init__.py|30
 tools/sim_player/__main__.py|1
-tools/sim_player/angular_cues.py|1
+tools/sim_player/angular_cues.py|2
 tools/sim_player/anomaly_detection.py|2
 tools/sim_player/anomaly_panel.py|1
 tools/sim_player/app.py|16
@@ -229,7 +229,7 @@ tools/sim_player/tests/test_v17_layout.py|1
 tools/sim_player/tests/test_v18_variants.py|2
 tools/sim_player/tests/test_v19_default_variant.py|3
 tools/sim_player/tests/test_v20_marker_lane.py|3
-tools/sim_player/tests/test_v7_gui.py|1
+tools/sim_player/tests/test_v7_gui.py|2
 tools/sim_player/tests/test_v8_range_slider.py|1
 tools/sim_player/tests/test_v9_gui.py|1
 tools/sim_player/tests/test_v9_playback_modes.py|1
@@ -300,7 +300,7 @@ tools/sim_player/workspace_help.py|1
 tools/sim_player/workspace_help_content.py|13
 core/dynamic_profiles.py|3
 tools/nl2_dynamic_profiles/__init__.py|1
-tools/nl2_dynamic_profiles/__main__.py|2
+tools/nl2_dynamic_profiles/__main__.py|3
 tools/nl2_dynamic_profiles/replay.py|3
 tools/nl2_dynamic_profiles/evaluate.py|1
 tools/nl2_dynamic_profiles/output.py|1
@@ -331,6 +331,8 @@ tools/sim_player/tests/test_dynamic_session_selector_v212.py|5
 tools/sim_player/tests/test_dynamic_export_inventory_v224.py|8
 docs/POC_DYNAMIC_PREPARATION_V202.md|7
 docs/GROUND_LOADING_ROLL_YAW_6X.md|1
+docs/GROUND_LOADING_VERTICAL_ROLL_BLEND.md|1
+tests/test_nl2_sine_guarded_v259.py|1
 docs/POC_V224_DYNAMIC_EXPORT_INVENTORY_VERIFICATION.txt|1
 docs/POC_V216_DYNAMIC_EXISTING_PROFILE_VISIBILITY_VERIFICATION.txt|1
 docs/POC_V215_DYNAMIC_WIZARD_IMPORT_VERIFICATION.txt|1

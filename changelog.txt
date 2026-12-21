@@ -1,4 +1,11 @@
-# changelog.txt ver 101
+# changelog.txt ver 102
+
+
+Global release v259 - POC runtime v259 / MDX Ride Analyzer runtime v259 - Near-vertical roll correction - 2026-12-06
+- Add the explicit sine_guarded cue, shown as Sinusoidal Roll (vertical blend), to the shared POC/Analyzer angular mapping and variant/CLI selection. Preserve the existing sine roll response through 70 degrees absolute pitch; blend with C1 smoothstep to roll-only quaternion gravity by 85 degrees. Evaluate the gravity branch directly at vertical to remove the ill-conditioned bank-angle calculation. Preserve the other five axes, including the existing Euler pitch.
+- Supply new Flying Beast and Wilderness Park Ground-Loading candidates with the existing 6x roll ceiling and yaw-reduction curves. Preserve every gain knot, fallback multiplier, reference trajectory, neutral height and telemetry setting; change only the roll cue and regenerate its processing identity, diagnostics and qualification evidence. Candidate ZIPs use the existing append-only POC import. No catalogue or preferred-variant change is installed by this delta.
+- Keep Euler, sine and gravity legacy arithmetic/default choices unchanged. Include exact legacy-cue and other-ride replay regressions, shared-cue/production/Analyzer integration tests, and complete recorded nominal/fallback/timing/transition/import/Visualizer validation. Source-hash enforcement for raw Analyzer replay remains intact; use saved diagnostics for older profiles whose source hashes predate this update.
+- Refer to docs/GROUND_LOADING_VERTICAL_ROLL_BLEND.md and docs/ground_loading_vertical_blend_results/ for installation, command-step results, cue-selection provenance and limits. The blend is continuous in attitude; it is not a time-domain actuator speed, acceleration or jerk limit. All three existing recordings informed final cue selection. Physical commissioning remains separate. POC and Analyzer advance to v259; SHS code is unchanged.
 
 
 Global release v258 - POC runtime v258 / MDX Ride Analyzer runtime v258 - Ground-Loading roll/yaw profile extension - 2026-12-06

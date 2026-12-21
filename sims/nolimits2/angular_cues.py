@@ -1,4 +1,4 @@
-# angular_cues.py ver 1
+# angular_cues.py ver 2
 """Shared experimental NL2 attitude-to-platform cue mathematics.
 
 Used by both the production NL2 adapter and the offline sim_player. No Qt,
@@ -18,12 +18,23 @@ from pathlib import Path
 EULER = "euler"
 SINE = "sine"
 GRAVITY = "gravity"
-MODES = (EULER, SINE, GRAVITY)
+SINE_GUARDED = "sine_guarded"
+# Keep the established mode order; existing saved choices retain their indices.
+MODES = (EULER, SINE, GRAVITY, SINE_GUARDED)
 MODE_LABELS = {
     EULER: "Euler (current POC)",
     SINE: "Sinusoidal Roll",
     GRAVITY: "Quaternion gravity vector",
+    SINE_GUARDED: "Sinusoidal Roll (vertical blend)",
 }
+
+# This opt-in cue attenuates only the ill-conditioned near-vertical bank cue.
+# Fixed source-versioned values: changing them requires profile regeneration.
+# The study uses the same absolute-pitch smoothstep and these exact boundaries.
+VERTICAL_BLEND_START_DEG = 70.0
+VERTICAL_BLEND_FULL_DEG = 85.0
+_VERTICAL_BLEND_START_RHO = math.cos(math.radians(VERTICAL_BLEND_START_DEG))
+_VERTICAL_BLEND_FULL_RHO = math.cos(math.radians(VERTICAL_BLEND_FULL_DEG))
 
 
 def normalize_quaternion(quat):
@@ -49,12 +60,42 @@ def gravity_up_local(quat):
     return lateral, vertical, longitudinal
 
 
+def guarded_sine_roll(lateral, vertical, *, roll_gain):
+    """Return a C1 sine-to-gravity roll cue without a vertical singularity.
+
+    For a unit local-up vector, rho = hypot(lateral, vertical) = |cos(pitch)|.
+    Ordinary sine bank divides the lateral component by rho; bank is undefined
+    when rho is zero. Outside the blend the existing sine arithmetic is used
+    exactly. Inside the fully attenuated region the roll-only gravity cue is
+    evaluated directly, including at rho == 0, with no angle or division there.
+
+    The smoothstep is in absolute pitch, between the fixed degree boundaries
+    above. Its first derivative vanishes at both ends. This is a conditioning
+    correction, not a frame-rate or actuator-velocity limiter.
+    """
+    rho = math.hypot(lateral, vertical)
+    gain = float(roll_gain)
+    gravity_roll = -gain * lateral
+    if rho <= _VERTICAL_BLEND_FULL_RHO:
+        return gravity_roll
+    sine_roll = -gain * math.sin(math.atan2(lateral, vertical))
+    if rho >= _VERTICAL_BLEND_START_RHO:
+        return sine_roll
+    absolute_pitch = math.degrees(math.acos(max(0.0, min(1.0, rho))))
+    u = ((absolute_pitch - VERTICAL_BLEND_START_DEG)
+         / (VERTICAL_BLEND_FULL_DEG - VERTICAL_BLEND_START_DEG))
+    blend = u * u * (3.0 - 2.0 * u)
+    return (1.0 - blend) * sine_roll + blend * gravity_roll
+
+
 def map_angular_cue(axes, quat, mode, *, roll_gain, pitch_gain):
     """Replace only normalized Roll/Pitch; preserve the other four axes.
 
     Existing Euler mode returns the recorded values byte-for-byte. The sine
     cue matches the linear Roll response for small angles; gravity mode uses
-    local gravity components to avoid Euler singularities and wraps.
+    local gravity components to avoid Euler singularities and wraps. The
+    opt-in guarded sine cue blends only Roll near vertical and returns the
+    other five input axes unchanged, including the original Euler Pitch.
 
     roll_gain = NL2 TELEMETRY_INTENSITY_FACTOR * ROLL_SCALE / pi
     pitch_gain = NL2 TELEMETRY_INTENSITY_FACTOR * PITCH_SCALE * 0.6
@@ -67,6 +108,10 @@ def map_angular_cue(axes, quat, mode, *, roll_gain, pitch_gain):
         return tuple(axes)
     lateral, vertical, longitudinal = gravity_up_local(quat)
     result = list(axes)
+    if mode == SINE_GUARDED:
+        roll = guarded_sine_roll(lateral, vertical, roll_gain=roll_gain)
+        result[3] = max(-1.0, min(1.0, roll))
+        return tuple(result)
     if mode == SINE:
         # NL2's current Euler Roll is atan2(lateral, vertical). Pure roll:
         # sin(roll) is smooth across +/-180 degrees. At pitch singularity,

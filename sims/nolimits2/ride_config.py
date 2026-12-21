@@ -1,4 +1,4 @@
-# ride_config.py ver 8 -- shared parks/calibration and variant schema helpers.
+# ride_config.py ver 9 -- shared parks/calibration and variant schema helpers.
 """NL2 park/calibration data and common variant schema validation.
 
 Variant labels are unique IDs within one platform JSON file. No variants live here.
@@ -69,7 +69,7 @@ POC_HIDDEN_PARKS = OPERATOR_HIDDEN_PARKS | ANALYZER_HIDDEN_PARKS
 DEFAULT_VARIANT_LABEL = "Mdx Logo Coaster"
 
 AXES = ("surge", "sway", "heave", "roll", "pitch", "yaw")
-CUES = frozenset(("euler", "sine", "gravity"))
+CUES = frozenset(("euler", "sine", "gravity", "sine_guarded"))
 HEAVE_MODES = frozenset(("legacy_height", "vertical_g", "normalized_height"))
 # A nonstandard variant name is the exact park name plus one or more
 # space-prefixed [modifier] groups; modifiers may not contain brackets.

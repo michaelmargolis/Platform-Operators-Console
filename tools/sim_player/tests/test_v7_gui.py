@@ -1,4 +1,4 @@
-# test_v7_gui.py ver 1
+# test_v7_gui.py ver 2
 """Qt6 Settings, menu and research-dock checks (Windows; skipped if no Qt6)."""
 from __future__ import annotations
 
@@ -23,10 +23,11 @@ def test_settings_are_visible_and_angular_docks_available():
         assert 'Settings…' in file_actions
         assert 'Options…' not in file_actions
         assert 'comparison' in window.panels
-        assert window.cue_box.count()==3
+        assert window.cue_box.count()==4
         assert window.cue_box.itemData(0)=='euler'
         assert window.cue_box.itemData(1)=='sine'
         assert window.cue_box.itemData(2)=='gravity'
+        assert window.cue_box.itemData(3)=='sine_guarded'
         assert window.twin_status.text().startswith('TWIN ')
         window.restore_default_layout()
         dialog=PlayerOptionsDialog(VisualizerSettings())
