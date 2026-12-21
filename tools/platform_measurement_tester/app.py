@@ -1120,7 +1120,7 @@ def main():
     mode.add_argument("--live",action="store_true",help="Enable ground-loading direct pressure output (explicit arm still required)")
     mode.add_argument("--twin",action="store_true",help="Simulate encoder/IMU; exercise pressure workflows without hardware")
     parser.add_argument("--twin-ip",help="Explicit EasyIP emulator IPv4 address; without this --twin is offline")
-    parser.add_argument("--usb-scale",action="store_true",help="Use a real XIAO USB scale with offline --twin; platform and motion sensors remain simulated")
+    parser.add_argument("--usb-scale",action="store_true",help="Use a real USB scale with offline --twin; platform and motion sensors remain simulated")
     parser.add_argument("--realistic",action="store_true",help="Use the data-informed offline simulator, with real timing settings")
     parser.add_argument("--scenario",choices=tuple(SCENARIOS),help="Realistic simulator scenario (default nominal)")
     args=parser.parse_args()

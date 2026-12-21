@@ -1,4 +1,27 @@
-# Platform Measurement Tester v27.0.0
+# Platform Measurement Tester v28.0.0
+
+## V28 — Arduino Nano and XIAO scale support
+
+Extract the complete ZIP to the existing POC repository root (with previous
+updates applied). No new PC dependencies. Both scale types use 115200 baud
+and the same V2 data fields. The connection waits for possible Nano reset,
+probes STATUS, and starts the MicroPython server via REPL only if needed.
+The Nano always runs its server; no REPL or firmware change on XIAO is
+needed. Successful handshakes identify nano, samd or rp2. No automatic tare.
+Close the Arduino Serial Monitor, Thonny or scale logger before connecting.
+The Weight tab procedure, measurement limits, stability gating and raw CSV
+precision remain unchanged. The v27 noise display still rounds to 10 g.
+
+Run the offline simulator with either real USB scale:
+```powershell
+py -3.11 -m tools.platform_measurement_tester --twin --realistic --usb-scale
+```
+
+Changed: `__init__.py`, `app.py`, `weight.py`, `scale_link.py`,
+`README.md`, `tests/test_weight.py`, `tests/test_dtop_validation.py`.
+No files added or removed. See validation in the release notes supplied
+with the Nano firmware. Physical USB connection and weighing must be tested
+on both boards before relying on measurements.
 
 ## V27 — scale readout and window sizing
 
